@@ -10,18 +10,17 @@ import numpy as np
 import requests
 from scipy.signal import resample_poly
 
-from .voice_input import correct_text, is_context_echo, profile, to_wav_bytes
+from .voice_input import CONFIG_DIR, ROOT, correct_text, is_context_echo, profile, to_wav_bytes
 
-ROOT = Path(__file__).resolve().parents[1]
 INBOX = Path(os.environ["LOCALAPPDATA"]) / "SoniNote" / "inbox"
 
 
 def client():
-    config = json.loads((ROOT / "voice_service.json").read_text(encoding="utf-8-sig"))
+    config = json.loads((CONFIG_DIR / "voice_service.json").read_text(encoding="utf-8-sig"))
     session = requests.Session()
     session.trust_env = False
-    session.verify = str(ROOT / config["certificate"])
-    session.headers["Authorization"] = "Bearer " + (ROOT / config["token_file"]).read_text().strip()
+    session.verify = str(CONFIG_DIR / config["certificate"])
+    session.headers["Authorization"] = "Bearer " + (CONFIG_DIR / config["token_file"]).read_text().strip()
     return session, config["server"].rstrip("/")
 
 

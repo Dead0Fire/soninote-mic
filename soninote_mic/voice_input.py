@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import io
 import json
+import os
 import queue
 import re
 import subprocess
@@ -28,8 +29,11 @@ import requests
 import sounddevice as sd
 from pynput import keyboard
 
-PROFILE = Path(__file__).resolve().parents[1] / "voice_profile.json"
-DIRECT_CONFIG = PROFILE.with_name("voice_service.json")
+ROOT = Path(__file__).resolve().parents[1]
+USER_CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", ROOT)) / "SoniNote" / "config"
+CONFIG_DIR = USER_CONFIG_DIR if (USER_CONFIG_DIR / "voice_service.json").is_file() else ROOT
+PROFILE = CONFIG_DIR / "voice_profile.json"
+DIRECT_CONFIG = CONFIG_DIR / "voice_service.json"
 HTTP = requests.Session()
 HTTP.trust_env = False
 
