@@ -50,24 +50,24 @@ class Utterance:
 
 def deliver(utterance, target, status):
     if utterance.speech < 0.16:
-        status("没听清")
+        status("没听清", "#52525B")
         return
     audio = to_wav_bytes(resample_poly(np.concatenate(utterance.audio), 1, 3), 16000)
-    status("转写中")
+    status("转写中…", "#B45309")
     try:
         text = correct_transcript(clean(transcribe(audio)))
         if not text:
-            status("没听清")
+            status("没听清", "#52525B")
         elif target and target == user.GetForegroundWindow():
             paste_text(text)
-            status("已输入")
+            status("已输入\n中键听写 · 右键离线录音", "#166534")
         else:
             pyperclip.copy(text)
-            status("已复制 · 窗口已切换")
+            status("已复制 · 窗口已切换\n中键听写 · 右键离线录音", "#B45309")
     except Exception:
         log.exception("dictation failed")
         atomic(INBOX / "last-dictation.retry", audio)
-        status("转写失败 · 已暂存")
+        status("转写失败 · 已暂存", "#B91C1C")
 
 
 class Card(SoniNoteMicBridge):
@@ -108,11 +108,11 @@ class Card(SoniNoteMicBridge):
             self.card_recording = True
             self._need_restart_rt = False
             self.ready = False
-            self.ui.status("录音卡离线录音中 · 再按保存")
+            self.ui.status("离线录音中（不是听写）\n再按右键保存", "#991B1B")
         if frame.type == P.TYPE_KEY and frame.cmd == 3 and self.live:
             self.card_recording = False
             self._need_restart_rt = True
-            self.ui.status("麦克风恢复中")
+            self.ui.status("正在恢复麦克风\n请稍候", "#B45309")
         if frame.type == P.TYPE_FILE and frame.cmd in (3, 4, 5):
             if self.transfer is not None:
                 self.transfer.put_nowait(frame)
@@ -131,7 +131,7 @@ class Card(SoniNoteMicBridge):
         self.trigger.clear()
         self.active = Utterance()
         self.finishing = False
-        self.ui.status("正在听…")
+        self.ui.status("听写中…\n停顿后自动输入", "#B45309")
         try:
             while not self.finishing and not self.ui.stop.is_set():
                 await asyncio.sleep(0.05)
@@ -152,7 +152,7 @@ class Card(SoniNoteMicBridge):
         failures = 0
         try:
             while client.is_connected and not self.ui.stop.is_set():
-                self.ui.status("麦克风连接中")
+                self.ui.status("麦克风连接中\n请稍候", "#52525B")
                 self.ready = False
                 self._decoder = OpusDecoder48k()
                 self._need_restart_rt = False
@@ -167,14 +167,14 @@ class Card(SoniNoteMicBridge):
                         break
                     if self._decoder.frames_decoded:
                         if not self.ready:
-                            self.ui.status("麦克风开 · 点此听写")
+                            self.ui.status("麦克风已开\n中键听写 · 右键离线录音", "#166534")
                             self.ready = True
                             failures = 0
                             log.info("VB-Cable streaming: %s", self.output.device_name)
                         if self.trigger.is_set():
                             await self.capture()
                             await asyncio.sleep(1)
-                            self.ui.status("麦克风开 · 点此听写")
+                            self.ui.status("麦克风已开\n中键听写 · 右键离线录音", "#166534")
                     await asyncio.sleep(0.04)
                 if not client.is_connected or self.ui.stop.is_set():
                     break
@@ -191,7 +191,7 @@ class Card(SoniNoteMicBridge):
                 await asyncio.sleep(0.25)
 
     async def import_file(self, client, name, path):
-        self.ui.status("同步中 · 点此先开麦")
+        self.ui.status("同步中\n请稍候", "#52525B")
         self.transfer = asyncio.Queue()
         temp = path.with_suffix(".part")
         errors = self._parser_main.crc_errors
@@ -232,7 +232,7 @@ class Card(SoniNoteMicBridge):
                 await self._send(client, P.TYPE_FILE, 7)
 
     async def sync(self, client):
-        self.ui.status("检查录音 · 点击跳过")
+        self.ui.status("检查录音\n点击跳过", "#52525B")
         if not await asyncio.to_thread(share_markers):
             return
         self._file_list_buf.clear()
@@ -257,7 +257,7 @@ class Card(SoniNoteMicBridge):
 
     async def connect(self):
         while not self.ui.stop.is_set():
-            self.ui.status("寻找录音卡")
+            self.ui.status("寻找录音卡\n中键听写 · 右键离线录音", "#52525B")
             try:
                 device = await self.find_device(5)
                 if not device:
@@ -275,7 +275,7 @@ class Card(SoniNoteMicBridge):
                         log.exception("AE23 unavailable")
                     state = await self._request(client, P.TYPE_KEY, P.KEY_GET_STATE, P.KEY_STATE_RESP)
                     while state and state.body[:1] in (b"\x01", b"\x03") and not self.ui.stop.is_set() and not self.trigger.is_set():
-                        self.ui.status("等待机身录音结束")
+                        self.ui.status("录音卡正在离线录音\n等待结束后再连接", "#991B1B")
                         await asyncio.sleep(2)
                         state = await self._request(client, P.TYPE_KEY, P.KEY_GET_STATE, P.KEY_STATE_RESP)
                     self.ui.card = self
@@ -307,12 +307,12 @@ class Panel:
         self.root.withdraw()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.label = tk.Label(self.root, bg="#183733", fg="white", font=("Microsoft YaHei UI", 10),
-                              text="连接中", width=18, height=2, cursor="hand2")
+        self.label = tk.Label(self.root, bg="#3F3F46", fg="white", font=("Microsoft YaHei UI", 10),
+                              text="连接中\n中键听写 · 右键离线录音", width=26, height=3, cursor="hand2")
         self.label.pack()
         self.label.bind("<Button-1>", self.start)
         self.label.bind("<Button-3>", lambda _: self.stop.set())
-        self.root.geometry(f"+{self.root.winfo_screenwidth()-210}+{self.root.winfo_screenheight()-115}")
+        self.root.geometry(f"+{self.root.winfo_screenwidth()-290}+{self.root.winfo_screenheight()-155}")
         self.root.update_idletasks()
         hwnd = self.hwnd = user.GetParent(self.root.winfo_id())
         user.SetWindowLongW(hwnd, -20, user.GetWindowLongW(hwnd, -20) | 0x08000000)
@@ -342,18 +342,20 @@ class Panel:
         current = user.GetForegroundWindow()
         return self.previous if current == self.hwnd else current
 
-    def status(self, text):
-        self.messages.put(text)
+    def status(self, text, color=None):
+        self.messages.put((text, color))
 
     def start(self, event):
         card = self.card
         if card:
             if user.GetForegroundWindow() == self.hwnd and self.previous:
                 user.SetForegroundWindow(self.previous)
-            if card.live:
+            if card.live and card.ready:
                 self.loop.call_soon_threadsafe(card.press)
-            else:
+            elif not card.live:
                 self.loop.call_soon_threadsafe(card.skip_sync.set)
+            else:
+                self.status("当前不能听写\n先保存录音卡离线录音", "#991B1B")
 
     def poll(self):
         if self.stop.is_set():
@@ -364,7 +366,10 @@ class Panel:
         if current and current != self.hwnd:
             self.previous = current
         while not self.messages.empty():
-            self.label.configure(text=self.messages.get())
+            text, color = self.messages.get()
+            self.label.configure(text=text)
+            if color:
+                self.label.configure(bg=color)
         self.root.after(70, self.poll)
 
     def bluetooth(self):
@@ -382,7 +387,7 @@ class Panel:
                 self.loop.run_until_complete(Card(self, output).connect())
             except Exception:
                 log.exception("VB-Cable error")
-                self.status("请检查 VB-Cable")
+                self.status("请检查 VB-Cable", "#B91C1C")
                 self.stop.wait(5)
             finally:
                 if output:
