@@ -1,0 +1,132 @@
+# soninote-mic
+
+把 **SoniNote（声云 W20 / CB08 / QS668）AI 录音卡** 通过蓝牙 BLE 实时推流改造成 **Windows 系统级无线虚拟麦克风**，自带无黑框桌面控制面板与实时人声增强 DSP。
+
+> Turn your **SoniNote (W20 / CB08 / QS668)** BLE voice recorder card into a real-time Windows virtual microphone with a clean desktop GUI and speech DSP pipeline.
+
+<p align="center">
+  <img src="docs/gui-preview.png" alt="SoniNote 虚拟麦克风桌面界面" width="420" />
+</p>
+
+---
+
+## 核心特性
+
+- **开箱即用桌面界面**：一键启动/停止、实时音量电平条、缓冲与续流状态显示，无黑框常驻。
+- **零 `opus.dll` 依赖**：直接通过 PyAV (`libopus`) 将 BLE `0xAE22` 推送的 40 字节/20 ms 裸 Opus 帧实时解码为 **48 kHz 浮点音频**，原生匹配 Windows 音频引擎。
+- **针对语音转文字与会议优化的实时 DSP**：
+  - **转文字推荐（默认）**：80 Hz 高通去低频轰鸣 + 3 kHz 清晰度 EQ + 人声门限 AGC + 软限幅（关闭频谱降噪以保留轻辅音，提升语音输入法/ASR 准确率）。
+  - **会议降噪**：额外开启自适应频谱降噪，适合风扇/空调等嘈杂环境。
+  - **原始直出**：关闭全部 DSP，保留原始解码音频。
+- **稳定防掉链设计**：
+  - 解决 Windows 下 PortAudio (COM STA) 与 Bleak WinRT (COM MTA) 的线程冲突；
+  - 自动检测并复位录音卡残留的「录音中」状态（防止上次异常断开导致 `RT_START` 失效）；
+  - **自动续流保活**：设备端单段超时停录或超过 5 秒无音频帧时自动续流，断线自动重连；
+  - **绝不干扰正常扬声器**：严格只输出至 `CABLE Input (VB-Audio Virtual Cable)`；
+  - **可选临时文件清理**：停止时仅精准删除本次当麦克风在机身存储产生的临时录音文件，不影响离线录音。
+
+---
+
+## 架构简图
+
+```text
+SoniNote 录音卡 (CB08 / W20 / QS668)
+   │  BLE 0xAE22 (16 kHz / 16 kbps 裸 Opus, 40B / 20ms)
+   ▼
+soninote-mic (Windows WinRT BLE + PyAV 48 kHz 解码 + 实时 DSP)
+   │  WASAPI 低延迟环形缓冲 (~120 ms)
+   ▼
+CABLE Input (VB-Audio Virtual Cable)
+   │  虚拟音频线内部回环
+   ▼
+CABLE Output (VB-Audio Virtual Cable)  ──► 微信 / 腾讯会议 / Zoom / OBS / 语音输入法
+```
+
+---
+
+## 完整使用步骤（Windows）
+
+### 第 1 步：安装虚拟声卡 VB-Cable（仅需一次）
+
+Windows 需要虚拟音频线将程序输出映射为系统麦克风：
+
+1. 前往 [VB-Audio 官网](https://vb-audio.com/Cable/) 下载 **VB-CABLE Virtual Audio Device**（Windows 版）并解压。
+2. 右键 **`VBCABLE_Setup_x64.exe`** → **以管理员身份运行** → 点击 **Install Driver**。
+3. 安装后检查 **Windows 设置 → 系统 → 声音**：
+   - 确保**输出设备（扬声器）**仍是你自己的正常扬声器（如 `扬声器 (Senary Audio)`，避免系统声音被切到 `CABLE Input`）；
+   - 将**输入设备（麦克风）**选为 **`CABLE Output (VB-Audio Virtual Cable)`**（或在微信 / 会议软件里单独选择它）。
+
+### 第 2 步：克隆仓库并安装依赖
+
+要求 **Python 3.10+** 与支持蓝牙 BLE 的 Windows 10/11 电脑：
+
+```powershell
+git clone https://github.com/Dead0Fire/soninote-mic.git
+cd soninote-mic
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 第 3 步：录音卡准备
+
+1. **开机**：长按录音卡右键开机（短按亮屏）。
+2. **切到「会议模式」**：机身侧面的模式切换键请切到**会议模式**（双模拟麦收音，关闭骨传导麦；通话/骨麦模式会导致声音发闷、识别率下降）。
+3. **断开其他主机**：确认手机上的 SoniNote App 或其他电脑没有占用该录音卡（BLE 录音卡同时只能被一台设备连接）。
+
+### 第 4 步：启动桌面控制面板
+
+双击 **`run_gui.bat`**（或在终端运行）：
+
+```powershell
+.\.venv\Scripts\pythonw.exe -m soninote_mic.gui
+```
+
+点击界面中的 **▶ 启动麦克风**，看到右上角变绿显示 **「推流中」**，对着录音卡说话时绿色音量条跟着跳动即可正常使用！
+
+> **提示**：你也可以右键创建桌面快捷方式，目标填 `.venv\Scripts\pythonw.exe -m soninote_mic.gui`，起始位置填仓库目录，即可一键无黑框启动。
+
+---
+
+## 命令行模式（进阶）
+
+如果不使用桌面界面，也可以通过 CLI 启动（支持同步录制 WAV 对比音质）：
+
+```powershell
+# 默认自动输出到 VB-Cable，硬件增益 3（高）
+.\.venv\Scripts\python.exe -m soninote_mic.app
+
+# 常用参数
+.\.venv\Scripts\python.exe -m soninote_mic.app --no-denoise --output-db 2 --auto-delete
+.\.venv\Scripts\python.exe -m soninote_mic.app --save-wav sample.wav
+.\.venv\Scripts\python.exe -m soninote_mic.app --list-devices
+```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--gain {1,2,3}` | 设置录音卡硬件增益（1=低，2=中，3=高，默认 `3`） |
+| `--output-db FLOAT` | 额外软件输出音量微调（dB，默认 `0`） |
+| `--no-denoise` | 关闭频谱降噪（推荐用于语音转文字） |
+| `--no-agc` / `--no-eq` / `--raw` | 单独关闭 AGC/EQ 或关闭全部 DSP |
+| `--auto-delete` | 退出时自动删除本次在机身存储产生的临时录音文件 |
+| `--address MAC` | 指定录音卡蓝牙 MAC 地址（默认自动扫描 `CB08`/`QS668`/`0xAE20`） |
+| `--device NAME` | 指定音频输出设备（默认自动选 `CABLE Input`，填 `default` 可扬声器试听） |
+
+---
+
+## 常见问题
+
+- **扫描不到录音卡**：检查是否仍被手机 SoniNote App 或其他设备连着；关掉手机蓝牙并短按录音卡右键亮屏后再试。
+- **开始录音后屏幕熄灭了**：正常省电行为，不会中断蓝牙推流。
+- **为什么不用 USB 线直接当麦克风？**：该录音卡 USB 接口在硬件描述符中仅暴露 Mass Storage（U 盘）类，无 USB Audio 接口，实时音频流仅通过 BLE `0xAE22` 推送。
+
+---
+
+## 致谢与协议参考
+
+- BLE 协议帧格式参考 [SonicloudTech/sonicloud_opensdk](https://github.com/SonicloudTech/sonicloud_opensdk)
+- 灵感来源：[forrestchang/beanmic](https://github.com/forrestchang/beanmic)
+
+## License
+
+[MIT](LICENSE)

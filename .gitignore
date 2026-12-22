@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Third-party SDK & driver binaries (do not commit)
+vendor/
+tools/
+
+# Local test recordings & logs
+*.wav
+*.opus
+*.log
+.DS_Store
+Thumbs.db
