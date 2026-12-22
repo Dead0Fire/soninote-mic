@@ -14,5 +14,10 @@ tools/
 *.wav
 *.opus
 *.log
+voice-access.token
+voice-server.crt
+voice_service.json
+voice_ssh_config
+voice_profile.json
 .DS_Store
 Thumbs.db

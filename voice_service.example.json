@@ -1,0 +1,5 @@
+{
+  "token_file": "voice-access.token",
+  "server": "https://192.168.1.10:18700",
+  "certificate": "voice-server.crt"
+}

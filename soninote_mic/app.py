@@ -5,6 +5,8 @@ import argparse
 import asyncio
 import ctypes
 import logging
+import os
+import re
 import signal
 import sys
 import time
@@ -125,11 +127,18 @@ class SoniNoteMicBridge:
                 self.rt_filename = frame.body.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
                 if self.rt_filename:
                     self._session_files.add(self.rt_filename)
+                    stamp = re.search(r"\d{8}-\d{6}", self.rt_filename)
+                    if stamp and os.environ.get("LOCALAPPDATA"):
+                        inbox = Path(os.environ["LOCALAPPDATA"]) / "SoniNote" / "inbox"
+                        try:
+                            inbox.mkdir(parents=True, exist_ok=True)
+                            (inbox / (stamp[0] + ".live")).touch()
+                        except OSError:
+                            logger.warning("无法标记麦克风录音")
             elif frame.cmd == P.RT_AUDIO_DATA:
                 self._last_audio_ts = time.monotonic()
                 for pcm in self._decoder.feed(frame.body):
-                    processed = self.dsp.process(pcm)
-                    self.output.push(processed)
+                    self._push_pcm(pcm)
             elif frame.cmd == P.RT_DEV_STATE:
                 state = frame.body[0] if frame.body else -1
                 if state == 2:
@@ -148,6 +157,9 @@ class SoniNoteMicBridge:
         fut = self._waiters.pop((frame.type, frame.cmd), None)
         if fut is not None and not fut.done():
             fut.set_result(frame)
+
+    def _push_pcm(self, pcm):
+        self.output.push(self.dsp.process(pcm))
 
     async def _send(self, client: BleakClient, type_: int, cmd: int, params: bytes = b"") -> None:
         frame = P.build_command(self._seq.next(), type_, cmd, params)

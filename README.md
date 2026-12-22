@@ -74,19 +74,47 @@ python -m venv .venv
 2. **切到「会议模式」**：机身侧面的模式切换键请切到**会议模式**（双模拟麦收音，关闭骨传导麦；通话/骨麦模式会导致声音发闷、识别率下降）。
 3. **断开其他主机**：确认手机上的 SoniNote App 或其他电脑没有占用该录音卡（BLE 录音卡同时只能被一台设备连接）。
 
-### 第 4 步：启动桌面控制面板
+### 第 4 步：启动 SoniNote
 
-双击 **`run_gui.bat`**（或在终端运行）：
+双击桌面快捷方式 **`SoniNote`**（或在项目目录运行）：
 
 ```powershell
-.\.venv\Scripts\pythonw.exe -m soninote_mic.gui
+.\.venv\Scripts\pythonw.exe -m soninote_mic.oneclick
 ```
 
-点击界面中的 **▶ 启动麦克风**，看到右上角变绿显示 **「推流中」**，对着录音卡说话时绿色音量条跟着跳动即可正常使用！
+看到右下角显示 **「麦克风开 · 点此听写」** 后即可使用。单击鼠标滚轮中键开始听写，停顿 0.7 秒后自动结束并粘贴到当前窗口。两个鼠标侧键仍保留前进、后退功能。
 
-> **提示**：你也可以右键创建桌面快捷方式，目标填 `.venv\Scripts\pythonw.exe -m soninote_mic.gui`，起始位置填仓库目录，即可一键无黑框启动。
+录音卡右键属于固件录音键。第一次按下开始离线录音，第二次按下保存；保存完成后虚拟麦克风自动恢复。
+
+> **提示**：你也可以右键创建桌面快捷方式，目标填 `.venv\Scripts\pythonw.exe -m soninote_mic.oneclick`，起始位置填仓库目录，即可一键无黑框启动。
 
 ---
+
+## 语音输入与个人纠错
+
+1. 启动 SoniNote，等待右下角显示「麦克风开 · 点此听写」。
+2. 把光标放到输入框。
+3. 单击鼠标滚轮中键说话，停顿后文字自动上屏。
+
+也可以双击 `run_voice_input.bat`，按住右 Ctrl 说话，松开后自动上屏。选中文字后按 F9 可执行纠错。
+
+默认用中文优先识别混说内容，保留英文术语。整段英文可以用 `run_voice_input.bat --language English` 启动。
+
+把 `voice_service.example.json` 复制为 `%LOCALAPPDATA%\SoniNote\config\voice_service.json`，再填写服务地址、证书和访问令牌文件。客户端通过 HTTPS 直连 NN 上的语音服务。
+
+NN 同时运行 Qwen3-ASR-1.7B 识别服务和 Qwen3-0.6B 纠错服务。`asr_server/server.py` 会把静音误识别出的热词列表过滤为空，避免把提示词贴进输入框。
+
+两台电脑可使用同一台 ASR 服务器。切换录音卡时，先关闭原来那台电脑的 SoniNote，再在另一台电脑启动 SoniNote。
+
+把 `voice_profile.example.json` 复制为 `%LOCALAPPDATA%\SoniNote\config\voice_profile.json`。每次识别或校对时自动读取。
+
+| 字段 | 用法 |
+| :--- | :--- |
+| `hotwords` | 加入常说的人名、软件名和术语。 |
+| `replacements` | 把经常出现的固定错词映射到你确认的正确写法。 |
+| `examples` | 填入 `{"before": "改前", "after": "改后"}`，让纠错模型参考你的语序。 |
+
+个人词表和改句示例保存在本机。要在两台电脑共用词表，把修改过的 `voice_profile.json` 同步到另一台。
 
 ## 命令行模式（进阶）
 

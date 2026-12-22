@@ -22,6 +22,8 @@ def find_virtual_cable_output() -> Optional[int]:
         low = name.lower()
         if "cable input" in low or "vb-audio virtual cable" in low:
             name_prio = 0 if "cable input" in low else 1
+            if "16ch" in low.replace(" ", ""):
+                name_prio += 2
             api_name = hostapis[dev["hostapi"]]["name"].lower()
             api_prio = 0 if "wasapi" in api_name else (1 if "directsound" in api_name else 2)
             candidates.append((name_prio * 10 + api_prio, idx, name))
