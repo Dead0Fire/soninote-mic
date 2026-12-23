@@ -21,3 +21,5 @@ voice_ssh_config
 voice_profile.json
 .DS_Store
 Thumbs.db
+
+soninote_known_hosts

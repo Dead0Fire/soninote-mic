@@ -6,3 +6,5 @@ scipy>=1.12
 pynput>=1.7.7
 pyperclip>=1.9
 requests>=2.32
+pystray>=0.19
+Pillow>=10.0

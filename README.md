@@ -76,37 +76,43 @@ python -m venv .venv
 
 ### 第 4 步：启动 SoniNote
 
-双击桌面快捷方式 **`SoniNote`**（或在项目目录运行）：
+双击桌面 **`SoniNote`**（或在项目目录运行）：
 
 ```powershell
 .\.venv\Scripts\pythonw.exe -m soninote_mic.oneclick
 ```
 
-看到右下角显示 **「麦克风开 · 点此听写」** 后即可使用。单击鼠标滚轮中键开始听写，停顿 0.7 秒后自动结束并粘贴到当前窗口。两个鼠标侧键仍保留前进、后退功能。
-
-录音卡右键属于固件录音键。第一次按下开始离线录音，第二次按下保存；保存完成后虚拟麦克风自动恢复。
-
-> **提示**：你也可以右键创建桌面快捷方式，目标填 `.venv\Scripts\pythonw.exe -m soninote_mic.oneclick`，起始位置填仓库目录，即可一键无黑框启动。
+启动后右下角托盘出现麦克风图标。右键图标可开启/暂停麦克风、同步离线录音、打开配置目录或退出。托盘提示变为「麦克风已开 · 中键听写」后即可使用。
 
 ---
 
-## 语音输入与个人纠错
+## 日常使用（托盘入口）
 
-1. 启动 SoniNote，等待右下角显示「麦克风开 · 点此听写」。
-2. 把光标放到输入框。
-3. 单击鼠标滚轮中键说话，停顿后文字自动上屏。
+程序启动后只有一个入口：右下角托盘的麦克风图标。
+
+1. 双击桌面 `SoniNote`，托盘出现图标，麦克风自动连接。
+2. **听写**：在任意输入框单击鼠标中键，说话，停顿 0.7 秒后文字自动上屏。
+3. **暂停/开启麦克风**：右键托盘图标，选择「暂停麦克风」或「开启麦克风」。
+4. **同步离线录音**：右键托盘图标，选择「同步离线录音」。默认启动时不同步。
+5. **退出**：右键托盘图标，选择「退出」。
+
+录音卡右键是录音卡自己的离线录音键。第一次按下开始离线录音，第二次按下保存。保存后虚拟麦克风自动暂停，避免录音卡再次震动并重新开始录音。需要继续听写时，从托盘菜单重新开启麦克风。
+
+实时推流期间录音卡产生的临时文件会在停止推流后自动从卡上删除，不会占用卡空间，也不会被当成离线录音同步。
+
+每次手动同步只处理最近 7 天内最新的 10 个文件。本地处理完成后立即删除 wav 和 json，只保留 Obsidian 笔记。
 
 也可以双击 `run_voice_input.bat`，按住右 Ctrl 说话，松开后自动上屏。选中文字后按 F9 可执行纠错。
 
 默认用中文优先识别混说内容，保留英文术语。整段英文可以用 `run_voice_input.bat --language English` 启动。
 
-把 `voice_service.example.json` 复制为 `%LOCALAPPDATA%\SoniNote\config\voice_service.json`，再填写服务地址、证书和访问令牌文件。客户端通过 HTTPS 直连 NN 上的语音服务。
+把 `voice_service.example.json` 复制到 `%LOCALAPPDATA%\SoniNote\config\voice_service.json`，再填写服务地址、证书和访问令牌文件。客户端通过 HTTPS 直连语音服务。服务私钥只保留在服务器上。
 
-NN 同时运行 Qwen3-ASR-1.7B 识别服务和 Qwen3-0.6B 纠错服务。`asr_server/server.py` 会把静音误识别出的热词列表过滤为空，避免把提示词贴进输入框。
+也支持 SSH 转发部署。语音识别默认使用本机端口 8765，文字纠错默认使用 8766。
 
-两台电脑可使用同一台 ASR 服务器。切换录音卡时，先关闭原来那台电脑的 SoniNote，再在另一台电脑启动 SoniNote。
+多台电脑可以使用同一台 ASR 服务器。切换录音卡时，先在原电脑暂停或退出 SoniNote，再在另一台电脑启动。
 
-把 `voice_profile.example.json` 复制为 `%LOCALAPPDATA%\SoniNote\config\voice_profile.json`。每次识别或校对时自动读取。
+把 `voice_profile.example.json` 复制到 `%LOCALAPPDATA%\SoniNote\config\voice_profile.json`。每次识别或校对时自动读取。
 
 | 字段 | 用法 |
 | :--- | :--- |
@@ -114,7 +120,7 @@ NN 同时运行 Qwen3-ASR-1.7B 识别服务和 Qwen3-0.6B 纠错服务。`asr_se
 | `replacements` | 把经常出现的固定错词映射到你确认的正确写法。 |
 | `examples` | 填入 `{"before": "改前", "after": "改后"}`，让纠错模型参考你的语序。 |
 
-个人词表和改句示例保存在本机。要在两台电脑共用词表，把修改过的 `voice_profile.json` 同步到另一台。
+个人词表和改句示例只保存在本机配置目录，不会进入 Git 仓库。
 
 ## 命令行模式（进阶）
 
@@ -158,3 +164,4 @@ NN 同时运行 Qwen3-ASR-1.7B 识别服务和 Qwen3-0.6B 纠错服务。`asr_se
 ## License
 
 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`)
+

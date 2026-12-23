@@ -1,6 +1,7 @@
 #!/bin/sh
-# Resume Qwen3-ASR-1.7B download via local proxy.
-cd "$HOME/asr-server" || exit 1
-"$HOME/.venvs/asr/bin/modelscope" download --model Qwen/Qwen3-ASR-1.7B \
-  --local_dir "$HOME/asr-server/Qwen3-ASR-1.7B" > "$HOME/asr-server/download3.log" 2>&1 \
-  && echo DONE > "$HOME/asr-server/setup.done"
+set -eu
+cd "${ASR_HOME:-$HOME/asr-server}"
+MODELSCOPE_BIN="${MODELSCOPE_BIN:-$HOME/.venvs/asr/bin/modelscope}"
+MODEL_ID="${ASR_MODEL_ID:-Qwen/Qwen3-ASR-1.7B}"
+MODEL_DIR="${ASR_MODEL_DIR:-$PWD/Qwen3-ASR-1.7B}"
+"$MODELSCOPE_BIN" download --model "$MODEL_ID" --local_dir "$MODEL_DIR"

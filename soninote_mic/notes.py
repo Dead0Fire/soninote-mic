@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import time
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -160,6 +161,12 @@ def partial_text_matches(draft, path, stamp):
 
 def worker(stop, status):
     while not stop.is_set():
+        for stale in INBOX.glob("*.part"):
+            stale.unlink(missing_ok=True)
+        cutoff = time.time() - 30 * 86400
+        for marker in INBOX.glob("*.live"):
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink(missing_ok=True)
         for path in sorted(INBOX.glob("*.wav")):
             if stop.is_set():
                 return
