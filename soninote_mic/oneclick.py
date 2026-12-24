@@ -25,13 +25,13 @@ from .audio_out import VirtualMicOutput, find_virtual_cable_output
 from .dsp import DspConfig, SpeechDsp
 from .notes import INBOX, atomic, clean, client, correct_transcript, transcribe, worker, share_markers
 from .voice_input import CONFIG_DIR, paste_text, to_wav_bytes
-from .local_ai import add_hotword, asr, llm, load_profile, nn_clean, type_text, wait_modifiers_released, PROFILE
+from .local_ai import asr, llm, type_text, wait_modifiers_released
 from .overlay import DictationBar
 from . import swapfix
 from .live_swap import LiveSwapCorrector
 from .features import (
     SystemAudioCapture, ensure_shortcuts_file, expand_shortcuts,
-    learn_from_edit, split_stable_preview,
+    split_stable_preview,
 )
 
 user = ctypes.windll.user32
@@ -156,7 +156,7 @@ def recognize(audio, pcm16k):
             log.warning("nn ASR unreachable, using local ASR: %s", error)
             NN_DOWN_UNTIL = time.monotonic() + 60
     if asr.available:
-        return asr.transcribe(pcm16k, load_profile().get("hotwords", [])), False
+        return asr.transcribe(pcm16k), False
     raise RuntimeError("nn unreachable and local ASR missing")
 
 
@@ -174,7 +174,6 @@ def deliver(utterance, target, ui):
     bar.show("转写中…", "#B45309")
     try:
         raw, via_nn = recognize(audio, pcm16k)
-        hot = load_profile().get("hotwords", [])
         text = expand_shortcuts(clean(raw))
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
@@ -544,8 +543,6 @@ class TrayPanel:
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
             "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
-            "<ctrl>+<alt>+l": lambda: threading.Thread(target=self._learn_from_selection, daemon=True).start(),
-            "<ctrl>+<alt>+h": lambda: threading.Thread(target=self._hotword_from_selection, daemon=True).start(),
             "<ctrl>+<alt>+k": lambda: threading.Thread(target=self._swapfix_selection, daemon=True).start(),
             "<esc>": self._on_esc,
         })
@@ -573,9 +570,6 @@ class TrayPanel:
                     else "实时打字换位纠错：已关（点击开启）",
                     self._toggle_live_swap,
                 ),
-                pystray.MenuItem("从剪贴板学习刚修改的词（选中后 Ctrl+Alt+L）", self._learn_from_clipboard),
-                pystray.MenuItem("把剪贴板文字加入热词（选中后 Ctrl+Alt+H）", self._hotword_from_clipboard),
-                pystray.MenuItem("编辑热词表", self._edit_hotwords),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("打开配置文件夹", self._open_config),
                 pystray.MenuItem("打开日志", self._open_log),
@@ -672,30 +666,6 @@ class TrayPanel:
         else:
             self.bar.show("实时打字换位纠错已关闭", "#52525B", 1500)
 
-    def _report_learned(self, pairs):
-        if pairs:
-            summary = "、".join(f"{a}→{b}" for a, b in pairs[:4])
-            self.bar.show(f"已学习替换：{summary}", "#166534", 2200)
-        elif not self.last_dictated_text:
-            self.bar.show("还没有最近一次听写记录可对比", "#52525B", 1800)
-        else:
-            self.bar.show("未发现可学习的局部词替换", "#52525B", 1800)
-
-    def _learn_from_clipboard(self, icon=None, item=None):
-        try:
-            self._report_learned(learn_from_edit(self.last_dictated_text, pyperclip.paste()))
-        except Exception:
-            log.exception("learn from clipboard")
-
-    def _learn_from_selection(self):
-        try:
-            selected, old = self._copy_selection()
-            if old is not None:
-                pyperclip.copy(old)
-            self._report_learned(learn_from_edit(self.last_dictated_text, selected or ""))
-        except Exception:
-            log.exception("learn from selection")
-
     def _start(self, icon=None, item=None):
         card = self.card
         if card and card.live and card.ready and self.mic_on.is_set() and self.loop is not None:
@@ -721,18 +691,6 @@ class TrayPanel:
 
     def _open_config(self, icon=None, item=None):
         os.startfile(CONFIG_DIR)
-
-    def _report_hotword(self, term):
-        if term:
-            self.bar.show(f"已加入热词：{term}", "#166534", 1800)
-        else:
-            self.bar.show("没有可加入的文字（1–30 字，单行）", "#52525B", 1800)
-
-    def _hotword_from_clipboard(self, icon=None, item=None):
-        try:
-            self._report_hotword(add_hotword(pyperclip.paste()))
-        except Exception:
-            log.exception("hotword from clipboard")
 
     def _copy_selection(self):
         """Return selected text (or None) and the previous clipboard content."""
@@ -784,20 +742,6 @@ class TrayPanel:
                 self.bar.show("没发现字母换位", "#52525B", 1200)
         except Exception:
             log.exception("swapfix")
-
-    def _hotword_from_selection(self):
-        try:
-            selected, old = self._copy_selection()
-            if old is not None:
-                pyperclip.copy(old)
-            self._report_hotword(add_hotword(selected) if selected else None)
-        except Exception:
-            log.exception("hotword from selection")
-
-    def _edit_hotwords(self, icon=None, item=None):
-        if not PROFILE.exists():
-            add_hotword("SoniNote")
-        os.startfile(PROFILE)
 
     def _open_log(self, icon=None, item=None):
         os.startfile(INBOX.parent)

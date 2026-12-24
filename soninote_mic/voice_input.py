@@ -315,9 +315,7 @@ class VoiceInput:
             return
         self.overlay.show("⏳ 识别中…", "#F59E0B")
         try:
-            settings = profile()
-            hotwords = ", ".join(settings.get("hotwords", []))
-            context = " ".join(filter(None, (self.args.context, hotwords)))
+            context = ""
             r = HTTP.post(
                 self.url,
                 files={"file": ("a.wav", to_wav_bytes(pcm, self.rate), "audio/wav")},
@@ -339,7 +337,6 @@ class VoiceInput:
         if not text:
             self.overlay.show("（没听清）", "#9AA4B2", 1200)
             return
-        text = correct_text(text, settings, self.args.corrector)
         if self._target != ctypes.windll.user32.GetForegroundWindow():
             pyperclip.copy(text)
             self.overlay.show("窗口已切换 · 结果已复制", "#F59E0B", 2500)

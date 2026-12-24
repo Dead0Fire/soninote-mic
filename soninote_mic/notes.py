@@ -56,26 +56,17 @@ def clean(text):
     text = re.sub(r"([，、,])\s*[，、,]+", r"\1", text)
     text = re.sub(r"([。！？])\s*[，、,]+", r"\1", text)
     text = re.sub(r"^[，、,；;\s]+", "", text)
-    for old, new in profile().get("replacements", {}).items():
-        if old:
-            text = text.replace(old, new)
     return " ".join(text.splitlines()).strip()
 
 
 def transcribe(audio):
-    from .features import shortcut_triggers
     session, base = client()
-    hot = list(dict.fromkeys([*profile().get("hotwords", []), *shortcut_triggers()]))
-    context = ", ".join(hot)
     with session:
         result = session.post(base + "/transcribe", files={"file": ("voice.wav", audio, "audio/wav")},
-                              data={"language": "Chinese", "context": context},
+                              data={"language": "Chinese", "context": ""},
                               timeout=(1.5, 90))
         result.raise_for_status()
-        text = result.json()["text"].strip()
-        if is_context_echo(text, context):
-            return ""
-        return strip_trailing_context_echo(text, context)
+        return result.json()["text"].strip()
 
 
 def correct_transcript(text):

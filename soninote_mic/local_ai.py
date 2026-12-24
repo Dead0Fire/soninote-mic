@@ -258,7 +258,7 @@ class LocalASR:
             rec.decode_stream(stream)
             text = stream.result.text.strip()
         self.idle.touch()
-        return normalize_english(text, hotwords or [])
+        return text
 
 
 def normalize_english(text: str, hotwords: list[str]) -> str:
