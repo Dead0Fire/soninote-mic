@@ -36,6 +36,48 @@ from .features import (
 
 user = ctypes.windll.user32
 log = logging.getLogger("card")
+IDLE_ROTATE_SECONDS = 30 * 60
+STOP_EVENT_NAME = "Local\\SoniNoteStop"
+MUTEX_NAME = "Local\\SoniNoteSingleClick"
+
+
+def _kernel32():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateEventW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)
+    k.CreateEventW.restype = ctypes.c_void_p
+    k.OpenEventW.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p)
+    k.OpenEventW.restype = ctypes.c_void_p
+    k.SetEvent.argtypes = (ctypes.c_void_p,)
+    k.SetEvent.restype = ctypes.c_int
+    k.ResetEvent.argtypes = (ctypes.c_void_p,)
+    k.ResetEvent.restype = ctypes.c_int
+    k.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    k.WaitForSingleObject.restype = ctypes.c_uint32
+    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+    k.CloseHandle.restype = ctypes.c_int
+    return k
+
+
+def signal_stop(timeout: float = 8.0) -> bool:
+    """Ask a running SoniNote instance to exit cleanly (send RT_STOP, clean temp files, disconnect)."""
+    k = _kernel32()
+    ev = k.OpenEventW(0x0002, False, STOP_EVENT_NAME)  # EVENT_MODIFY_STATE
+    if not ev:
+        return False
+    k.SetEvent(ev)
+    k.CloseHandle(ev)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        m = k.CreateMutexW(None, False, MUTEX_NAME)
+        exists = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+        if m:
+            k.CloseHandle(m)
+        if not exists:
+            return True
+        time.sleep(0.15)
+    return False
 
 
 class Utterance:
@@ -265,15 +307,19 @@ class Card(SoniNoteMicBridge):
     async def stream(self, client):
         self.live = True
         failures = 0
+        need_final_stop = False
         try:
             while client.is_connected and not self.ui.stop.is_set():
                 if not self.ui.mic_on.is_set():
                     break
-                self.ui.status("麦克风连接中", "#52525B")
+                self.ui.status("正在启动推流…", "#52525B")
                 self.ready = False
                 self._decoder = OpusDecoder48k()
                 self._need_restart_rt = False
-                self._last_audio_ts = time.monotonic()
+                segment_started = time.monotonic()
+                self._last_audio_ts = segment_started
+                planned_rotate = False
+                need_final_stop = True
                 await self._send(client, P.TYPE_REALTIME, P.RT_START)
                 while client.is_connected and not self.ui.stop.is_set():
                     if not self.ui.mic_on.is_set():
@@ -285,6 +331,16 @@ class Card(SoniNoteMicBridge):
                     if self.ui.sync_requested.is_set():
                         break
                     if self._need_restart_rt or time.monotonic() - self._last_audio_ts > 5:
+                        break
+                    if (
+                        (time.monotonic() - segment_started) >= IDLE_ROTATE_SECONDS
+                        and not self.active
+                        and not self.busy
+                        and not self.trigger.is_set()
+                    ):
+                        planned_rotate = True
+                        log.info("30-minute idle rotation: stopping stream to clean temp files")
+                        self.ui.status("例行清理临时文件并续流…", "#52525B")
                         break
                     if self._decoder.frames_decoded:
                         if not self.ready:
@@ -300,21 +356,28 @@ class Card(SoniNoteMicBridge):
                     await asyncio.sleep(0.04)
                 if not client.is_connected or self.ui.stop.is_set():
                     break
-                failures += 1
-                if failures > 3:
-                    raise IOError("BLE stream stalled")
+                is_sync = self.ui.sync_requested.is_set()
+                is_pause = not self.ui.mic_on.is_set()
+                if not planned_rotate and not is_sync and not is_pause:
+                    failures += 1
+                    if failures > 3:
+                        raise IOError("BLE stream stalled")
+                self.ready = False
                 await self._send(client, P.TYPE_REALTIME, P.RT_STOP)
+                need_final_stop = False
                 await asyncio.sleep(0.25)
                 if self.auto_delete and self._session_files:
                     try:
                         await self._cleanup_session_files(client)
                     except Exception:
                         log.exception("cleanup failed")
-                if self.ui.sync_requested.is_set():
+                if is_pause:
+                    break
+                if is_sync:
                     self.ui.sync_requested.clear()
                     try:
                         await self.sync(client)
-                        self.ui.status("同步完成 · 麦克风已开", "#166534")
+                        self.ui.status("同步完成 · 麦克风待命", "#166534")
                     except Exception:
                         log.exception("sync failed")
                         self.ui.status("同步失败", "#B91C1C")
@@ -322,14 +385,18 @@ class Card(SoniNoteMicBridge):
         finally:
             self.ready = False
             self.live = False
-            if client.is_connected:
-                await self._send(client, P.TYPE_REALTIME, P.RT_STOP)
-                await asyncio.sleep(0.25)
+            if need_final_stop and client.is_connected:
+                log.info("stopping stream cleanly and cleaning session files")
+                try:
+                    await self._send(client, P.TYPE_REALTIME, P.RT_STOP)
+                    await asyncio.sleep(0.25)
+                except Exception:
+                    log.exception("RT_STOP failed on exit")
                 if self.auto_delete and self._session_files:
                     try:
                         await self._cleanup_session_files(client)
                     except Exception:
-                        log.exception("cleanup failed")
+                        log.exception("cleanup failed on exit")
 
     async def import_file(self, client, name, path):
         self.ui.status("同步中\n请稍候", "#52525B")
@@ -408,11 +475,13 @@ class Card(SoniNoteMicBridge):
                 self.ui.status("麦克风已暂停", "#52525B")
                 await asyncio.sleep(0.4)
                 continue
-            self.ui.status("寻找录音卡", "#52525B")
+            self.ui.status("扫描录音卡中…", "#52525B")
             try:
                 device = await self.find_device(5)
-                if not device:
+                if not device or self.ui.stop.is_set():
                     continue
+                self.ui.status("正在连接录音卡…", "#52525B")
+                log.info("connecting to %s (%s)", device.name or "SoniNote", device.address)
                 async with BleakClient(device, disconnected_callback=self._on_disconnect) as client:
                     self._disconnected.clear()
                     self.trigger.clear()
@@ -808,18 +877,47 @@ class TrayPanel:
 
 
 if __name__ == "__main__":
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateMutexW.restype = ctypes.c_void_p
-    mutex = kernel.CreateMutexW(None, False, "Local\\SoniNoteSingleClick")
+    import sys
+
+    if "--stop" in sys.argv[1:]:
+        raise SystemExit(0 if signal_stop() else 1)
+
+    kernel = _kernel32()
+    mutex = kernel.CreateMutexW(None, False, MUTEX_NAME)
     if not mutex or ctypes.get_last_error() == 183:
         raise SystemExit
+    stop_event = kernel.CreateEventW(None, True, False, STOP_EVENT_NAME)
+    if stop_event:
+        kernel.ResetEvent(stop_event)
     INBOX.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=INBOX.parent / "card.log", level=logging.INFO)
+    log_handler = logging.FileHandler(INBOX.parent / "card.log", encoding="utf-8")
+    logging.basicConfig(
+        handlers=[log_handler],
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
+    )
     panel = TrayPanel()
-    threading.Thread(target=worker, args=(panel.stop, panel.status), daemon=True).start()
-    threading.Thread(target=panel.bluetooth, daemon=True).start()
+
+    def _watch_stop_event():
+        while not panel.stop.is_set():
+            if stop_event and kernel.WaitForSingleObject(stop_event, 300) == 0:
+                log.info("received graceful stop event")
+                panel.stop.set()
+                llm.stop()
+                return
+
+    threading.Thread(target=_watch_stop_event, daemon=True, name="stop-watcher").start()
+    worker_thread = threading.Thread(target=worker, args=(panel.stop, panel.status), daemon=True)
+    worker_thread.start()
+    bt_thread = threading.Thread(target=panel.bluetooth, daemon=True, name="bluetooth")
+    bt_thread.start()
     panel.run()
     panel.stop.set()
+    panel.live_swap.stop()
     llm.stop()
+    bt_thread.join(timeout=6.0)
+    if stop_event:
+        kernel.CloseHandle(stop_event)
+    kernel.CloseHandle(mutex)
 
 
