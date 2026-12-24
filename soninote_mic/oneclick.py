@@ -539,6 +539,7 @@ class TrayPanel:
         )
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
+            "<ctrl>+<alt>+m": lambda: threading.Thread(target=self._toggle_mic, daemon=True).start(),
             "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
             "<ctrl>+<alt>+k": lambda: threading.Thread(target=self._swapfix_selection, daemon=True).start(),
             "<esc>": self._on_esc,
@@ -557,7 +558,10 @@ class TrayPanel:
                     else "音频源：录音卡麦克风（Ctrl+Alt+S 切系统声音）",
                     self._toggle_source,
                 ),
-                pystray.MenuItem(lambda _: "暂停麦克风" if self.mic_on.is_set() else "开启麦克风", self._toggle_mic),
+                pystray.MenuItem(
+                    lambda _: "暂停麦克风（Ctrl+Alt+M）" if self.mic_on.is_set() else "开启麦克风（Ctrl+Alt+M / 中键）",
+                    self._toggle_mic,
+                ),
                 pystray.MenuItem("同步离线录音", self._sync_now),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
@@ -661,7 +665,10 @@ class TrayPanel:
 
     def _start(self, icon=None, item=None):
         card = self.card
-        if card and card.live and card.ready and self.mic_on.is_set() and self.loop is not None:
+        if not self.mic_on.is_set():
+            self._toggle_mic()
+            return
+        if card and card.live and card.ready and self.loop is not None:
             self.loop.call_soon_threadsafe(card.press)
         elif self.loop is None:
             self.status("正在启动", "#B45309")
@@ -672,9 +679,11 @@ class TrayPanel:
         if self.mic_on.is_set():
             self.mic_on.clear()
             self.status("麦克风已暂停", "#52525B")
+            self.bar.show("麦克风已暂停 · 中键或 Ctrl+Alt+M 开启", "#52525B", 1800)
         else:
             self.mic_on.set()
             self.status("正在开启麦克风", "#B45309")
+            self.bar.show("🎙 正在开启麦克风… 连好后再按一次开始听写", "#B45309", 2000)
 
     def _sync_now(self, icon=None, item=None):
         if not self.mic_on.is_set():
@@ -780,8 +789,13 @@ class TrayPanel:
             threading.Thread(target=self._toggle_dictation, daemon=True).start()
             self.listener.suppress_event()
             return
+        if not self.mic_on.is_set():
+            self.middle_down = True
+            self._toggle_mic()
+            self.listener.suppress_event()
+            return
         card = self.card
-        if card is None or not card.ready or not self.mic_on.is_set() or self.loop is None:
+        if card is None or not card.ready or self.loop is None:
             return False
         self.middle_down = True
         if card.active:
