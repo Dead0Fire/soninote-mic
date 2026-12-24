@@ -39,7 +39,7 @@ log = logging.getLogger("card")
 
 
 class Utterance:
-    def __init__(self, sr: int = 48000, quiet_limit: float = 1.6):
+    def __init__(self, sr: int = 48000, quiet_limit: float = 1.0):
         self.sr = sr
         self.quiet_limit = quiet_limit
         self.audio = []
@@ -226,7 +226,7 @@ class Card(SoniNoteMicBridge):
 
     async def capture(self):
         self.trigger.clear()
-        self.active = Utterance(sr=48000, quiet_limit=1.6)
+        self.active = Utterance(sr=48000, quiet_limit=1.0)
         self.finishing = False
         self.ui.cancel_dictation.clear()
         self.ui.stop_dictation_now.clear()
