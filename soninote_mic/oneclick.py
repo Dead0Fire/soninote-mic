@@ -28,6 +28,7 @@ from .voice_input import CONFIG_DIR, paste_text, to_wav_bytes
 from .local_ai import add_hotword, asr, llm, load_profile, nn_clean, type_text, wait_modifiers_released, PROFILE
 from .overlay import DictationBar
 from . import swapfix
+from .live_swap import LiveSwapCorrector
 from .features import (
     SystemAudioCapture, ensure_shortcuts_file, expand_shortcuts,
     learn_from_edit, split_stable_preview,
@@ -459,6 +460,9 @@ class TrayPanel:
         self.listener = mouse.Listener(win32_event_filter=self.mouse_event)
         self.listener.start()
         self.bar = DictationBar()
+        self.live_swap = LiveSwapCorrector(
+            on_fix=lambda a, b: self.bar.show(f"换位纠错：{a} → {b}", "#166534", 900)
+        )
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
             "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
@@ -485,6 +489,12 @@ class TrayPanel:
                 pystray.MenuItem("同步离线录音", self._sync_now),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("管理语音快捷短语", self._edit_shortcuts),
+                pystray.MenuItem(
+                    lambda _: "实时打字换位纠错：已开（点击关闭）"
+                    if self.live_swap.enabled
+                    else "实时打字换位纠错：已关（点击开启）",
+                    self._toggle_live_swap,
+                ),
                 pystray.MenuItem("从剪贴板学习刚修改的词（选中后 Ctrl+Alt+L）", self._learn_from_clipboard),
                 pystray.MenuItem("把剪贴板文字加入热词（选中后 Ctrl+Alt+H）", self._hotword_from_clipboard),
                 pystray.MenuItem("编辑热词表", self._edit_hotwords),
@@ -576,6 +586,13 @@ class TrayPanel:
 
     def _edit_shortcuts(self, icon=None, item=None):
         os.startfile(ensure_shortcuts_file())
+
+    def _toggle_live_swap(self, icon=None, item=None):
+        self.live_swap.enabled = not self.live_swap.enabled
+        if self.live_swap.enabled:
+            self.bar.show("实时打字换位纠错已开启（lain → lian）", "#166534", 1500)
+        else:
+            self.bar.show("实时打字换位纠错已关闭", "#52525B", 1500)
 
     def _report_learned(self, pairs):
         if pairs:
@@ -709,6 +726,7 @@ class TrayPanel:
 
     def _quit(self, icon=None, item=None):
         self.stop.set()
+        self.live_swap.stop()
         llm.stop()
 
     def _poll(self):
