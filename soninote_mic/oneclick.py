@@ -13,17 +13,21 @@ import wave
 import numpy as np
 import pyperclip
 import pystray
+import requests
 from bleak import BleakClient
 from PIL import Image, ImageDraw
-from pynput import mouse
+from pynput import keyboard, mouse
 from scipy.signal import resample_poly
 
 from . import protocol as P
 from .app import SoniNoteMicBridge, OpusDecoder48k
 from .audio_out import VirtualMicOutput, find_virtual_cable_output
 from .dsp import DspConfig, SpeechDsp
-from .notes import INBOX, atomic, clean, correct_transcript, transcribe, worker, share_markers
+from .notes import INBOX, atomic, clean, client, correct_transcript, transcribe, worker, share_markers
 from .voice_input import CONFIG_DIR, paste_text, to_wav_bytes
+from .local_ai import add_hotword, asr, llm, load_profile, nn_clean, type_text, wait_modifiers_released, PROFILE
+from .overlay import DictationBar
+from . import swapfix
 
 user = ctypes.windll.user32
 log = logging.getLogger("card")
@@ -50,26 +54,63 @@ class Utterance:
             self.speech < 0.16 and self.seconds > 8)
 
 
-def deliver(utterance, target, status):
+NN_DOWN_UNTIL = 0.0
+
+
+def recognize(audio, pcm16k):
+    """nn Qwen3-ASR first; local SenseVoice-Small when nn is unreachable."""
+    global NN_DOWN_UNTIL
+    if time.monotonic() >= NN_DOWN_UNTIL:
+        try:
+            return transcribe(audio), True
+        except (requests.ConnectionError, requests.Timeout) as error:
+            log.warning("nn ASR unreachable, using local ASR: %s", error)
+            NN_DOWN_UNTIL = time.monotonic() + 60
+    if asr.available:
+        return asr.transcribe(pcm16k, load_profile().get("hotwords", [])), False
+    raise RuntimeError("nn unreachable and local ASR missing")
+
+
+def deliver(utterance, target, ui):
+    status, bar = ui.status, ui.bar
     if utterance.speech < 0.16:
         status("没听清", "#52525B")
+        bar.show("没听清", "#52525B", 1200)
         return
-    audio = to_wav_bytes(resample_poly(np.concatenate(utterance.audio), 1, 3), 16000)
+    pcm16k = resample_poly(np.concatenate(utterance.audio), 1, 3).astype(np.float32)
+    audio = to_wav_bytes(pcm16k, 16000)
     status("转写中…", "#B45309")
+    bar.show("转写中…", "#B45309")
     try:
-        text = correct_transcript(clean(transcribe(audio)))
+        raw, via_nn = recognize(audio, pcm16k)
+        hot = load_profile().get("hotwords", [])
+        text = clean(raw)
+        if via_nn:
+            text = correct_transcript(text)
+            session, base = client()
+            with session:
+                text = nn_clean(text, hot, session, base)
+        else:
+            text = llm.clean(text, hot, punctuate=True)  # local llama-server, started on demand
+        log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
+        source = "" if via_nn else "（本机识别）"
         if not text:
             status("没听清", "#52525B")
+            bar.show("没听清", "#52525B", 1200)
         elif target and target == user.GetForegroundWindow():
-            paste_text(text)
+            if not type_text(text):
+                paste_text(text)
             status("已输入\n中键听写 · 右键离线录音", "#166534")
+            bar.show("✓ " + text[:80] + source, "#166534", 1800)
         else:
             pyperclip.copy(text)
             status("已复制 · 窗口已切换\n中键听写 · 右键离线录音", "#B45309")
+            bar.show("窗口已切换，已复制：" + text[:60], "#B45309", 2500)
     except Exception:
         log.exception("dictation failed")
         atomic(INBOX / "last-dictation.retry", audio)
         status("转写失败 · 已暂存", "#B91C1C")
+        bar.show("转写失败 · 已暂存", "#B91C1C", 2500)
 
 
 class Card(SoniNoteMicBridge):
@@ -134,6 +175,7 @@ class Card(SoniNoteMicBridge):
         self.active = Utterance()
         self.finishing = False
         self.ui.status("听写中…\n停顿后自动输入", "#B45309")
+        self.ui.bar.show("🎙 听写中… 停顿后自动输入", "#B45309")
         try:
             while not self.finishing and not self.ui.stop.is_set():
                 await asyncio.sleep(0.05)
@@ -145,7 +187,7 @@ class Card(SoniNoteMicBridge):
             return
         self.busy = True
         try:
-            await asyncio.to_thread(deliver, utterance, self.target, self.ui.status)
+            await asyncio.to_thread(deliver, utterance, self.target, self.ui)
         finally:
             self.busy = False
 
@@ -343,6 +385,12 @@ class TrayPanel:
         self.loop = None
         self.listener = mouse.Listener(win32_event_filter=self.mouse_event)
         self.listener.start()
+        self.bar = DictationBar()
+        self.hotkeys = keyboard.GlobalHotKeys({
+            "<ctrl>+<alt>+h": lambda: threading.Thread(target=self._hotword_from_selection, daemon=True).start(),
+            "<ctrl>+<alt>+k": lambda: threading.Thread(target=self._swapfix_selection, daemon=True).start(),
+        })
+        self.hotkeys.start()
         self.icon = pystray.Icon(
             "soninote",
             self._image(),
@@ -352,6 +400,9 @@ class TrayPanel:
                 pystray.MenuItem("开始听写", self._start, default=True),
                 pystray.MenuItem(lambda _: "暂停麦克风" if self.mic_on.is_set() else "开启麦克风", self._toggle_mic),
                 pystray.MenuItem("同步离线录音", self._sync_now),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("把剪贴板文字加入热词（选中后 Ctrl+Alt+H 更快）", self._hotword_from_clipboard),
+                pystray.MenuItem("编辑热词表", self._edit_hotwords),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("打开配置文件夹", self._open_config),
                 pystray.MenuItem("打开日志", self._open_log),
@@ -400,11 +451,89 @@ class TrayPanel:
     def _open_config(self, icon=None, item=None):
         os.startfile(CONFIG_DIR)
 
+    def _report_hotword(self, term):
+        if term:
+            self.bar.show(f"已加入热词：{term}", "#166534", 1800)
+        else:
+            self.bar.show("没有可加入的文字（1–30 字，单行）", "#52525B", 1800)
+
+    def _hotword_from_clipboard(self, icon=None, item=None):
+        try:
+            self._report_hotword(add_hotword(pyperclip.paste()))
+        except Exception:
+            log.exception("hotword from clipboard")
+
+    def _copy_selection(self):
+        """Return selected text (or None) and the previous clipboard content."""
+        wait_modifiers_released()
+        try:
+            old = pyperclip.paste()
+        except Exception:
+            old = None
+        marker = f"soninote-sel-{time.monotonic_ns()}"
+        pyperclip.copy(marker)
+        kb = keyboard.Controller()
+        with kb.pressed(keyboard.Key.ctrl):
+            kb.press("c")
+            kb.release("c")
+        selected = marker
+        for _ in range(10):
+            time.sleep(0.05)
+            selected = pyperclip.paste()
+            if selected != marker:
+                break
+        return (None if selected == marker else selected), old
+
+    def _swapfix_selection(self):
+        """Ctrl+Alt+K: fix swapped letters in the selection, or in the word before the cursor."""
+        try:
+            selected, old = self._copy_selection()
+            kb = keyboard.Controller()
+            auto_selected = False
+            if not selected:
+                with kb.pressed(keyboard.Key.ctrl, keyboard.Key.shift):
+                    kb.press(keyboard.Key.left)
+                    kb.release(keyboard.Key.left)
+                time.sleep(0.05)
+                selected, _ = self._copy_selection()
+                auto_selected = True
+            if old is not None:
+                pyperclip.copy(old)
+            if not selected:
+                self.bar.show("没有可纠正的文字", "#52525B", 1200)
+                return
+            fixed, changes = swapfix.fix_text(selected)
+            if changes:
+                type_text(fixed)
+                self.bar.show("换位纠错：" + "、".join(f"{a}→{b}" for a, b in changes[:6]), "#166534", 1800)
+            else:
+                if auto_selected:
+                    kb.press(keyboard.Key.right)
+                    kb.release(keyboard.Key.right)
+                self.bar.show("没发现字母换位", "#52525B", 1200)
+        except Exception:
+            log.exception("swapfix")
+
+    def _hotword_from_selection(self):
+        try:
+            selected, old = self._copy_selection()
+            if old is not None:
+                pyperclip.copy(old)
+            self._report_hotword(add_hotword(selected) if selected else None)
+        except Exception:
+            log.exception("hotword from selection")
+
+    def _edit_hotwords(self, icon=None, item=None):
+        if not PROFILE.exists():
+            add_hotword("SoniNote")
+        os.startfile(PROFILE)
+
     def _open_log(self, icon=None, item=None):
         os.startfile(INBOX.parent)
 
     def _quit(self, icon=None, item=None):
         self.stop.set()
+        llm.stop()
 
     def _poll(self):
         while not self.stop.is_set():
@@ -483,5 +612,6 @@ if __name__ == "__main__":
     threading.Thread(target=panel.bluetooth, daemon=True).start()
     panel.run()
     panel.stop.set()
+    llm.stop()
 
 

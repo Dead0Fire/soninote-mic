@@ -122,6 +122,18 @@ python -m venv .venv
 
 个人词表和改句示例只保存在本机配置目录，不会进入 Git 仓库。
 
+### 去语气词、离线兜底与快捷键
+
+| 功能 | 说明 |
+| :--- | :--- |
+| 去语气词 | 识别后自动删除「嗯、呃、那个、就是说、然后然后」等口头禅和重复词，不改写原意。ASR 服务器可达时由服务器上的 Qwen3-0.6B 完成，本机不占内存。 |
+| 离线兜底 | 服务器连不上时自动改用本机 SenseVoice-Small（sherpa-onnx）识别，再用本机 llama.cpp + Qwen3-0.6B 去语气词、补标点。两者都按需加载，空闲 90 秒后自动卸载。 |
+| 直接上屏 | 通过 `SendInput` Unicode 键入，不占用剪贴板；底部悬浮条显示听写状态，不抢焦点。 |
+| `Ctrl+Alt+H` | 把选中的文字加入热词。托盘菜单也可从剪贴板添加或直接编辑热词表。 |
+| `Ctrl+Alt+K` | 自动修正选中文字（未选中时为光标前一个词）里的相邻字母换位，如 `teh→the`、`nihoa→nihao`。 |
+
+本机离线模型放在 `%LOCALAPPDATA%\SoniNote\local`：`llama/llama-server.exe`（llama.cpp Vulkan 版）、`Qwen3-0.6B-Q8_0.gguf`、`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/`。缺少时自动跳过对应步骤。
+
 ## 命令行模式（进阶）
 
 如果不使用桌面界面，也可以通过 CLI 启动（支持同步录制 WAV 对比音质）：

@@ -59,7 +59,7 @@ def transcribe(audio):
     with session:
         result = session.post(base + "/transcribe", files={"file": ("voice.wav", audio, "audio/wav")},
                               data={"language": "Chinese", "context": context},
-                              timeout=(4, 90))
+                              timeout=(1.5, 90))
         result.raise_for_status()
         text = result.json()["text"].strip()
         return "" if is_context_echo(text, context) else text

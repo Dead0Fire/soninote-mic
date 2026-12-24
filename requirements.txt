@@ -8,3 +8,4 @@ pyperclip>=1.9
 requests>=2.32
 pystray>=0.19
 Pillow>=10.0
+sherpa-onnx>=1.12  # optional: offline fallback ASR
