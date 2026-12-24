@@ -203,12 +203,14 @@ class Card(SoniNoteMicBridge):
             self.card_recording = True
             self._need_restart_rt = False
             self.ready = False
-            self.ui.status("离线录音中（不是听写）\n再按右键保存", "#991B1B")
+            self.ui.status("🔴 离线录音中（会保留，不是听写）\n再按右键保存", "#DC2626")
+            self.ui.bar.show("🔴 离线录音中（会保留文件，不是听写）· 再按录音卡右键保存", "#DC2626")
         if frame.type == P.TYPE_KEY and frame.cmd == 3 and self.live:
             self.card_recording = False
             self._need_restart_rt = True
             self.ui.mic_on.clear()
-            self.ui.status("录音已保存 · 麦克风暂停\n托盘菜单可重新开启", "#B45309")
+            self.ui.status("离线录音已保存 · 麦克风暂停\n托盘菜单可重新开启", "#52525B")
+            self.ui.bar.show("✓ 离线录音已保存（已保留在卡上）· 麦克风已暂停", "#166534", 3000)
         if frame.type == P.TYPE_FILE and frame.cmd in (3, 4, 5):
             if self.transfer is not None:
                 self.transfer.put_nowait(frame)
@@ -228,8 +230,8 @@ class Card(SoniNoteMicBridge):
         self.finishing = False
         self.ui.cancel_dictation.clear()
         self.ui.stop_dictation_now.clear()
-        self.ui.status("听写中…\n停顿后自动输入 · Esc 取消", "#B45309")
-        self.ui.bar.show("🎙 听写中… 停顿自动上屏 · Esc 取消", "#B45309")
+        self.ui.status("听写中（不保留录音）", "#B45309")
+        self.ui.bar.show("🟡 听写中（不保留录音）… 停顿上屏 · 再按立刻结束 · Esc 取消", "#B45309")
         preview_stop = threading.Event()
         threading.Thread(
             target=run_live_preview, args=(self.active, preview_stop, self.ui.bar, False), daemon=True
@@ -286,14 +288,15 @@ class Card(SoniNoteMicBridge):
                         break
                     if self._decoder.frames_decoded:
                         if not self.ready:
-                            self.ui.status("麦克风已开 · 中键听写", "#166534")
+                            self.ui.status("麦克风待命（卡上计时仅为推流，不保留）", "#166534")
+                            self.ui.bar.show("🟢 麦克风待命（卡上计时仅为推流，不保留录音）· 中键/Ctrl+Alt+Space 听写", "#166534", 2600)
                             self.ready = True
                             failures = 0
                             log.info("VB-Cable streaming: %s", self.output.device_name)
                         if self.trigger.is_set():
                             await self.capture()
                             await asyncio.sleep(1)
-                            self.ui.status("麦克风已开 · 中键听写", "#166534")
+                            self.ui.status("麦克风待命（卡上计时仅为推流，不保留）", "#166534")
                     await asyncio.sleep(0.04)
                 if not client.is_connected or self.ui.stop.is_set():
                     break
@@ -508,10 +511,10 @@ class TrayPanel:
         threading.Thread(target=self._poll, daemon=True).start()
 
     @staticmethod
-    def _image():
+    def _image(color: str = "#52525B"):
         image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
-        draw.ellipse((4, 4, 60, 60), fill="#166534")
+        draw.ellipse((4, 4, 60, 60), fill=color)
         draw.rounded_rectangle((24, 12, 40, 40), radius=8, fill="white")
         draw.arc((16, 28, 48, 56), 0, 180, fill="white", width=6)
         draw.line((32, 52, 32, 58), fill="white", width=6)
@@ -736,10 +739,13 @@ class TrayPanel:
             except queue.Empty:
                 continue
             self.status_text = text.splitlines()[0] if text else ""
+            color_changed = bool(color and color != self.status_color)
             if color:
                 self.status_color = color
             try:
                 self.icon.title = "SoniNote · " + self.status_text
+                if color_changed:
+                    self.icon.icon = self._image(self.status_color)
                 self.icon.update_menu()
             except Exception:
                 pass
