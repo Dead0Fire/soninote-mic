@@ -29,10 +29,7 @@ from .local_ai import asr, llm, type_text, wait_modifiers_released
 from .overlay import DictationBar
 from . import swapfix
 from .live_swap import LiveSwapCorrector
-from .features import (
-    SystemAudioCapture, ensure_shortcuts_file, expand_shortcuts,
-    split_stable_preview,
-)
+from .features import SystemAudioCapture, split_stable_preview
 
 user = ctypes.windll.user32
 log = logging.getLogger("card")
@@ -174,7 +171,7 @@ def deliver(utterance, target, ui):
     bar.show("转写中…", "#B45309")
     try:
         raw, via_nn = recognize(audio, pcm16k)
-        text = expand_shortcuts(clean(raw))
+        text = clean(raw)
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
         if not text:
@@ -563,7 +560,6 @@ class TrayPanel:
                 pystray.MenuItem(lambda _: "暂停麦克风" if self.mic_on.is_set() else "开启麦克风", self._toggle_mic),
                 pystray.MenuItem("同步离线录音", self._sync_now),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("管理语音快捷短语", self._edit_shortcuts),
                 pystray.MenuItem(
                     lambda _: "实时打字换位纠错：已开（点击关闭）"
                     if self.live_swap.enabled
@@ -655,9 +651,6 @@ class TrayPanel:
             self.bar.show("已取消系统声音转写", "#52525B", 1000)
             return
         deliver(utt, target, self)
-
-    def _edit_shortcuts(self, icon=None, item=None):
-        os.startfile(ensure_shortcuts_file())
 
     def _toggle_live_swap(self, icon=None, item=None):
         self.live_swap.enabled = not self.live_swap.enabled
