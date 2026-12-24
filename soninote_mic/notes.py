@@ -54,8 +54,10 @@ def clean(text):
 
 
 def transcribe(audio):
+    from .features import shortcut_triggers
     session, base = client()
-    context = ", ".join(profile()["hotwords"])
+    hot = list(dict.fromkeys([*profile().get("hotwords", []), *shortcut_triggers()]))
+    context = ", ".join(hot)
     with session:
         result = session.post(base + "/transcribe", files={"file": ("voice.wav", audio, "audio/wav")},
                               data={"language": "Chinese", "context": context},

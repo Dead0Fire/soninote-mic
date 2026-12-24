@@ -28,30 +28,76 @@ from .voice_input import CONFIG_DIR, paste_text, to_wav_bytes
 from .local_ai import add_hotword, asr, llm, load_profile, nn_clean, type_text, wait_modifiers_released, PROFILE
 from .overlay import DictationBar
 from . import swapfix
+from .features import (
+    SystemAudioCapture, ensure_shortcuts_file, expand_shortcuts,
+    learn_from_edit, split_stable_preview,
+)
 
 user = ctypes.windll.user32
 log = logging.getLogger("card")
 
 
 class Utterance:
-    def __init__(self):
+    def __init__(self, sr: int = 48000, quiet_limit: float = 0.7):
+        self.sr = sr
+        self.quiet_limit = quiet_limit
         self.audio = []
+        self.lock = threading.Lock()
         self.seconds = self.quiet = self.speech = 0.0
         self.noise = 0.0015
 
     def push(self, pcm):
-        self.audio.append(pcm)
-        length = len(pcm) / 48000
-        self.seconds += length
-        rms = float(np.sqrt(np.mean(pcm ** 2)))
-        if rms > max(0.004, self.noise * 3):
-            self.speech += length
-            self.quiet = 0
-        else:
-            self.noise = 0.98 * self.noise + 0.02 * rms
-            self.quiet += length
-        return (self.speech >= 0.16 and self.quiet >= 0.7) or self.seconds >= 55 or (
-            self.speech < 0.16 and self.seconds > 8)
+        with self.lock:
+            self.audio.append(pcm)
+            length = len(pcm) / self.sr
+            self.seconds += length
+            rms = float(np.sqrt(np.mean(pcm ** 2)))
+            if rms > max(0.004, self.noise * 3):
+                self.speech += length
+                self.quiet = 0
+            else:
+                self.noise = 0.98 * self.noise + 0.02 * rms
+                self.quiet += length
+            return (self.speech >= 0.16 and self.quiet >= self.quiet_limit) or self.seconds >= 55 or (
+                self.speech < 0.16 and self.seconds > 10)
+
+    def snapshot_pcm16k(self) -> np.ndarray | None:
+        with self.lock:
+            if not self.audio:
+                return None
+            raw = np.concatenate(self.audio)
+        if self.sr == 16000:
+            return raw.astype(np.float32)
+        return resample_poly(raw, 1, 3).astype(np.float32)
+
+
+def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: DictationBar, is_system: bool):
+    """Periodically re-transcribe the growing utterance on nn (~0.24s) for live HUD preview."""
+    color = "#4338CA" if is_system else "#B45309"
+    prefix = "🔊 " if is_system else "🎙 "
+    prev_text = ""
+    committed = ""
+    last_sec = 0.0
+    while not stop_evt.wait(0.85):
+        if time.monotonic() < NN_DOWN_UNTIL:
+            continue
+        if utterance.speech < 0.25 or utterance.seconds - last_sec < 0.6:
+            continue
+        pcm16k = utterance.snapshot_pcm16k()
+        if pcm16k is None or pcm16k.size < 4800:
+            continue
+        last_sec = utterance.seconds
+        try:
+            curr = transcribe(to_wav_bytes(pcm16k, 16000))
+        except Exception:
+            continue
+        if stop_evt.is_set() or not curr:
+            continue
+        committed, tail = split_stable_preview(prev_text, curr, committed)
+        prev_text = curr
+        shown_c = (prefix + committed)[-70:] if committed else prefix
+        shown_t = tail[-45:]
+        bar.show_live(shown_c, shown_t, color)
 
 
 NN_DOWN_UNTIL = 0.0
@@ -77,7 +123,9 @@ def deliver(utterance, target, ui):
         status("没听清", "#52525B")
         bar.show("没听清", "#52525B", 1200)
         return
-    pcm16k = resample_poly(np.concatenate(utterance.audio), 1, 3).astype(np.float32)
+    pcm16k = utterance.snapshot_pcm16k()
+    if pcm16k is None:
+        return
     audio = to_wav_bytes(pcm16k, 16000)
     status("转写中…", "#B45309")
     bar.show("转写中…", "#B45309")
@@ -92,19 +140,22 @@ def deliver(utterance, target, ui):
                 text = nn_clean(text, hot, session, base)
         else:
             text = llm.clean(text, hot, punctuate=True)  # local llama-server, started on demand
+        text = expand_shortcuts(text)
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
         if not text:
             status("没听清", "#52525B")
             bar.show("没听清", "#52525B", 1200)
         elif target and target == user.GetForegroundWindow():
+            ui.last_dictated_text = text
             if not type_text(text):
                 paste_text(text)
-            status("已输入\n中键听写 · 右键离线录音", "#166534")
+            status("已输入\n中键/Ctrl+Alt+Space 听写", "#166534")
             bar.show("✓ " + text[:80] + source, "#166534", 1800)
         else:
+            ui.last_dictated_text = text
             pyperclip.copy(text)
-            status("已复制 · 窗口已切换\n中键听写 · 右键离线录音", "#B45309")
+            status("已复制 · 窗口已切换\n中键/Ctrl+Alt+Space 听写", "#B45309")
             bar.show("窗口已切换，已复制：" + text[:60], "#B45309", 2500)
     except Exception:
         log.exception("dictation failed")
@@ -172,18 +223,35 @@ class Card(SoniNoteMicBridge):
 
     async def capture(self):
         self.trigger.clear()
-        self.active = Utterance()
+        self.active = Utterance(sr=48000, quiet_limit=0.7)
         self.finishing = False
-        self.ui.status("听写中…\n停顿后自动输入", "#B45309")
-        self.ui.bar.show("🎙 听写中… 停顿后自动输入", "#B45309")
+        self.ui.cancel_dictation.clear()
+        self.ui.stop_dictation_now.clear()
+        self.ui.status("听写中…\n停顿后自动输入 · Esc 取消", "#B45309")
+        self.ui.bar.show("🎙 听写中… 停顿自动上屏 · Esc 取消", "#B45309")
+        preview_stop = threading.Event()
+        threading.Thread(
+            target=run_live_preview, args=(self.active, preview_stop, self.ui.bar, False), daemon=True
+        ).start()
+        cancelled = False
         try:
             while not self.finishing and not self.ui.stop.is_set():
+                if self.ui.cancel_dictation.is_set():
+                    cancelled = True
+                    break
+                if self.ui.stop_dictation_now.is_set():
+                    break
                 await asyncio.sleep(0.05)
                 if self._disconnected.is_set() or time.monotonic() - self._last_audio_ts > 4:
                     break
         finally:
+            preview_stop.set()
             utterance, self.active = self.active, None
         if self.ui.stop.is_set():
+            return
+        if cancelled:
+            self.ui.status("已取消", "#52525B")
+            self.ui.bar.show("已取消听写", "#52525B", 1000)
             return
         self.busy = True
         try:
@@ -383,12 +451,21 @@ class TrayPanel:
         self.status_color = "#52525B"
         self.middle_down = False
         self.loop = None
+        self.audio_source = "mic"  # "mic" or "system" (WASAPI loopback)
+        self.sys_busy = False
+        self.last_dictated_text = ""
+        self.cancel_dictation = threading.Event()
+        self.stop_dictation_now = threading.Event()
         self.listener = mouse.Listener(win32_event_filter=self.mouse_event)
         self.listener.start()
         self.bar = DictationBar()
         self.hotkeys = keyboard.GlobalHotKeys({
+            "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
+            "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
+            "<ctrl>+<alt>+l": lambda: threading.Thread(target=self._learn_from_selection, daemon=True).start(),
             "<ctrl>+<alt>+h": lambda: threading.Thread(target=self._hotword_from_selection, daemon=True).start(),
             "<ctrl>+<alt>+k": lambda: threading.Thread(target=self._swapfix_selection, daemon=True).start(),
+            "<esc>": self._on_esc,
         })
         self.hotkeys.start()
         self.icon = pystray.Icon(
@@ -397,11 +474,19 @@ class TrayPanel:
             "SoniNote · 连接中",
             menu=pystray.Menu(
                 pystray.MenuItem(lambda _: "状态：" + self.status_text, None, enabled=False),
-                pystray.MenuItem("开始听写", self._start, default=True),
+                pystray.MenuItem("开始/结束听写（中键 / Ctrl+Alt+Space）", self._toggle_dictation, default=True),
+                pystray.MenuItem(
+                    lambda _: "音频源：电脑系统声音（Ctrl+Alt+S 切回麦克风）"
+                    if self.audio_source == "system"
+                    else "音频源：录音卡麦克风（Ctrl+Alt+S 切系统声音）",
+                    self._toggle_source,
+                ),
                 pystray.MenuItem(lambda _: "暂停麦克风" if self.mic_on.is_set() else "开启麦克风", self._toggle_mic),
                 pystray.MenuItem("同步离线录音", self._sync_now),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("把剪贴板文字加入热词（选中后 Ctrl+Alt+H 更快）", self._hotword_from_clipboard),
+                pystray.MenuItem("管理语音快捷短语", self._edit_shortcuts),
+                pystray.MenuItem("从剪贴板学习刚修改的词（选中后 Ctrl+Alt+L）", self._learn_from_clipboard),
+                pystray.MenuItem("把剪贴板文字加入热词（选中后 Ctrl+Alt+H）", self._hotword_from_clipboard),
                 pystray.MenuItem("编辑热词表", self._edit_hotwords),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("打开配置文件夹", self._open_config),
@@ -424,6 +509,97 @@ class TrayPanel:
 
     def run(self):
         self.icon.run()
+
+    def _on_esc(self):
+        if (self.card and self.card.active) or self.sys_busy:
+            self.cancel_dictation.set()
+
+    def _toggle_source(self, icon=None, item=None):
+        self.audio_source = "system" if self.audio_source == "mic" else "mic"
+        if self.audio_source == "system":
+            self.status("音频源：电脑系统声音", "#4338CA")
+            self.bar.show("🔊 已切到电脑系统声音（中键 / Ctrl+Alt+Space 开始转写）", "#4338CA", 2200)
+        else:
+            self.status("音频源：录音卡麦克风", "#166534")
+            self.bar.show("🎙 已切回录音卡麦克风", "#166534", 1800)
+
+    def _toggle_dictation(self, icon=None, item=None):
+        if (self.card and self.card.active) or self.sys_busy:
+            self.stop_dictation_now.set()
+            return
+        if self.audio_source == "system":
+            threading.Thread(target=self._capture_system_audio, args=(self.target(),), daemon=True).start()
+            return
+        self._start()
+
+    def _capture_system_audio(self, target):
+        if self.sys_busy:
+            return
+        self.sys_busy = True
+        self.cancel_dictation.clear()
+        self.stop_dictation_now.clear()
+        utt = Utterance(sr=16000, quiet_limit=1.2)
+        done = threading.Event()
+
+        def on_pcm(pcm):
+            if utt.push(pcm):
+                done.set()
+
+        cap = SystemAudioCapture(on_pcm)
+        preview_stop = threading.Event()
+        try:
+            dev = cap.start()
+            self.status(f"转写电脑声音 ({dev})", "#4338CA")
+            self.bar.show("🔊 正在听电脑声音… 再按结束 · Esc 取消", "#4338CA")
+            threading.Thread(
+                target=run_live_preview, args=(utt, preview_stop, self.bar, True), daemon=True
+            ).start()
+            while not done.is_set() and not self.stop.is_set():
+                if self.cancel_dictation.is_set() or self.stop_dictation_now.is_set():
+                    break
+                time.sleep(0.05)
+        except Exception as exc:
+            log.exception("system audio capture failed")
+            self.bar.show(f"系统音频捕获失败：{exc}", "#B91C1C", 2500)
+            return
+        finally:
+            preview_stop.set()
+            cap.stop()
+            self.sys_busy = False
+
+        if self.stop.is_set():
+            return
+        if self.cancel_dictation.is_set():
+            self.bar.show("已取消系统声音转写", "#52525B", 1000)
+            return
+        deliver(utt, target, self)
+
+    def _edit_shortcuts(self, icon=None, item=None):
+        os.startfile(ensure_shortcuts_file())
+
+    def _report_learned(self, pairs):
+        if pairs:
+            summary = "、".join(f"{a}→{b}" for a, b in pairs[:4])
+            self.bar.show(f"已学习替换：{summary}", "#166534", 2200)
+        elif not self.last_dictated_text:
+            self.bar.show("还没有最近一次听写记录可对比", "#52525B", 1800)
+        else:
+            self.bar.show("未发现可学习的局部词替换", "#52525B", 1800)
+
+    def _learn_from_clipboard(self, icon=None, item=None):
+        try:
+            self._report_learned(learn_from_edit(self.last_dictated_text, pyperclip.paste()))
+        except Exception:
+            log.exception("learn from clipboard")
+
+    def _learn_from_selection(self):
+        try:
+            selected, old = self._copy_selection()
+            if old is not None:
+                pyperclip.copy(old)
+            self._report_learned(learn_from_edit(self.last_dictated_text, selected or ""))
+        except Exception:
+            log.exception("learn from selection")
 
     def _start(self, icon=None, item=None):
         card = self.card
@@ -561,13 +737,21 @@ class TrayPanel:
             self.listener.suppress_event()
         if message != 0x0207 or self.stop.is_set():
             return False
+        if any(user.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+            return False
+        if self.audio_source == "system":
+            self.middle_down = True
+            threading.Thread(target=self._toggle_dictation, daemon=True).start()
+            self.listener.suppress_event()
+            return
         card = self.card
         if card is None or not card.ready or not self.mic_on.is_set() or self.loop is None:
             return False
-        if any(user.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
-            return False
         self.middle_down = True
-        self.loop.call_soon_threadsafe(card.press)
+        if card.active:
+            self.stop_dictation_now.set()
+        else:
+            self.loop.call_soon_threadsafe(card.press)
         self.listener.suppress_event()
 
     def target(self):

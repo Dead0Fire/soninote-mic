@@ -1,4 +1,6 @@
-"""Small always-on-top dictation bar (bottom centre). Never takes focus."""
+"""Small always-on-top dictation HUD (bottom centre). Never takes focus.
+Supports two-tone live preview (bright committed prefix + soft grey changing tail).
+"""
 import ctypes
 import queue
 import threading
@@ -20,7 +22,10 @@ class DictationBar:
         self.ready.wait(3)
 
     def show(self, text: str, color: str = "#1F2937", hide_ms: int = 0) -> None:
-        self.q.put((text, color, hide_ms))
+        self.q.put(("plain", text, "", color, hide_ms))
+
+    def show_live(self, committed: str, tail: str, color: str = "#B45309") -> None:
+        self.q.put(("live", committed, tail, color, 0))
 
     def hide(self) -> None:
         self.q.put(None)
@@ -30,29 +35,37 @@ class DictationBar:
         root.withdraw()
         root.overrideredirect(True)
         root.attributes("-topmost", True)
-        root.attributes("-alpha", 0.92)
-        self.label = tk.Label(root, text="", font=("Microsoft YaHei UI", 11), fg="white", bg="#1F2937",
-                              padx=16, pady=7, wraplength=640, justify="left")
-        self.label.pack()
-        self._mapped = False
+        root.attributes("-alpha", 0.93)
+        self.frame = tk.Frame(root, bg="#1F2937", padx=16, pady=8)
+        self.frame.pack()
+        self.lbl_main = tk.Label(
+            self.frame, text="", font=("Microsoft YaHei UI", 11),
+            fg="#FFFFFF", bg="#1F2937", wraplength=660, justify="left",
+        )
+        self.lbl_main.pack(side="left")
+        self.lbl_tail = tk.Label(
+            self.frame, text="", font=("Microsoft YaHei UI", 11),
+            fg="#CBD5E1", bg="#1F2937", wraplength=420, justify="left",
+        )
+        self.lbl_tail.pack(side="left")
         root.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
         style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         ctypes.windll.user32.SetWindowLongW(
             hwnd, GWL_EXSTYLE,
-            style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+            style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+        )
         self._hide_job = None
         self.hwnd = hwnd
-        # map once invisibly at startup so later shows never go through Tk (which could activate)
+        # Map once invisibly at startup so later shows never activate
         root.attributes("-alpha", 0.0)
         root.geometry("1x1+0+0")
         root.deiconify()
         root.update()
         ctypes.windll.user32.ShowWindow(hwnd, 0)
-        root.attributes("-alpha", 0.92)
-        self._mapped = True
+        root.attributes("-alpha", 0.93)
         self.ready.set()
-        root.after(50, self._poll)
+        root.after(40, self._poll)
         root.mainloop()
 
     def _poll(self) -> None:
@@ -62,8 +75,16 @@ class DictationBar:
                 if item is None:
                     self._set_visible(False)
                     continue
-                text, color, hide_ms = item
-                self.label.config(text=text, bg=color)
+                mode, main_txt, tail_txt, color, hide_ms = item
+                self.frame.config(bg=color)
+                self.lbl_main.config(text=main_txt, bg=color)
+                if mode == "live" and tail_txt:
+                    self.lbl_tail.config(text=tail_txt, bg=color)
+                    if not self.lbl_tail.winfo_ismapped():
+                        self.lbl_tail.pack(side="left")
+                else:
+                    if self.lbl_tail.winfo_ismapped():
+                        self.lbl_tail.pack_forget()
                 self.root.update_idletasks()
                 w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
                 sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -76,16 +97,12 @@ class DictationBar:
                     self._hide_job = self.root.after(hide_ms, lambda: self._set_visible(False))
         except queue.Empty:
             pass
-        self.root.after(50, self._poll)
+        self.root.after(40, self._poll)
 
     def _set_visible(self, visible: bool) -> None:
         user = ctypes.windll.user32
         if visible:
-            if not self._mapped:
-                # map once through Tk (window has NOACTIVATE style), afterwards only ShowWindow
-                self.root.deiconify()
-                self._mapped = True
             user.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
-            user.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # TOPMOST, NOSIZE|NOMOVE|NOACTIVATE
+            user.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
         else:
             user.ShowWindow(self.hwnd, 0)  # SW_HIDE
