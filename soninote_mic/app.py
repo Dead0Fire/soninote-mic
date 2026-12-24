@@ -306,12 +306,14 @@ class SoniNoteMicBridge:
             return
         targets = {f.split(".")[0] for f in self._session_files if f}
         deleted = 0
-        for name, raw_entry in self._file_list_buf:
-            stem = name.rstrip(".").split(".")[0]
-            if stem and stem in targets:
+        for name, _raw_entry in self._file_list_buf:
+            base = name.rstrip(".").split(".")[0]
+            if base and base in targets:
+                payload = bytes(4) + (base + ".wav").encode("utf-8").ljust(24, b"\x00")
                 await self._request(
-                    client, P.TYPE_FILE, P.FILE_DELETE_ONE, P.FILE_DELETE_ONE_RESP, raw_entry, timeout=2.0
+                    client, P.TYPE_FILE, P.FILE_DELETE_ONE, P.FILE_DELETE_ONE_RESP, payload, timeout=2.0
                 )
+                await asyncio.sleep(0.12)
                 deleted += 1
         if deleted:
             print(f"[清理] 已自动删除本次麦克风产生的 {deleted} 个机身临时文件。", flush=True)
