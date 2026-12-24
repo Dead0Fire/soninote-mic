@@ -452,22 +452,36 @@ class Card(SoniNoteMicBridge):
             if self._file_list_done.is_set():
                 break
             await asyncio.sleep(0.05)
-        cutoff = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() - 7 * 86400))
-        newest = sorted(
-            (entry for entry in self._file_list_buf
-             if (match := re.search(r"\d{8}-\d{6}", entry[0])) and match[0] >= cutoff
-             and not (INBOX / (match[0] + ".live")).exists()),
-            key=lambda entry: re.search(r"\d{8}-\d{6}", entry[0])[0],
-            reverse=True,
-        )[:10]
-        for name, raw in newest:
+        now_ts = time.time()
+        cutoff = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_ts - 7 * 86400))
+        drift_cutoff = time.strftime("%Y%m%d-%H%M%S", time.localtime(now_ts - 45 * 86400))
+        pending = []
+        for entry in self._file_list_buf:
+            name, raw = entry
+            match = re.search(r"\d{8}-\d{6}", name)
+            if not match:
+                continue
+            stamp = match[0]
+            if (INBOX / (stamp + ".live")).exists():
+                continue
+            # Include recent recordings (<=7d) AND drifted-clock recordings (>45d old, e.g. RTC reset).
+            is_recent = stamp >= cutoff
+            is_drifted = stamp < drift_cutoff
+            if not (is_recent or is_drifted):
+                continue
+            key = hashlib.sha256(raw).hexdigest()[:10]
+            path = INBOX / f"{stamp}-{key}.wav"
+            if path.exists() or path.with_suffix(".done").exists():
+                continue
+            pending.append((is_recent, stamp, name, path))
+        pending.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        drifted_count = sum(1 for item in pending if not item[0])
+        if drifted_count:
+            log.info("sync: %d pending (%d with drifted card clock)", len(pending), drifted_count)
+        for _is_recent, _stamp, name, path in pending[:10]:
             if self.trigger.is_set() or self.skip_sync.is_set() or self.ui.stop.is_set():
                 return
-            match = re.search(r"\d{8}-\d{6}", name)
-            key = hashlib.sha256(raw).hexdigest()[:10]
-            path = INBOX / f"{match[0]}-{key}.wav"
-            if not path.exists() and not path.with_suffix(".done").exists():
-                await self.import_file(client, name, path)
+            await self.import_file(client, name, path)
 
     async def connect(self):
         while not self.ui.stop.is_set():
