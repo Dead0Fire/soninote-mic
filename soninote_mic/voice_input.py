@@ -68,6 +68,26 @@ def profile() -> dict:
     return json.loads(PROFILE.read_text(encoding="utf-8-sig"))
 
 
+def strip_trailing_context_echo(text: str, context: str) -> str:
+    """Strip a hotword/context list accidentally appended at the end of an utterance."""
+    if not text or not context:
+        return text
+    items = [item.strip() for item in re.split(r"[,，、;；\n]+", context) if item.strip()]
+    if len(items) < 2:
+        return text
+    norm_items = {"".join(c for c in it.casefold() if c.isalnum()) for it in items}
+    norm_items.discard("")
+    # Check trailing sentence/segment after a terminal punctuation mark or comma list
+    m = re.search(r"([。！？!?]\s*)([^。！？!?]+)[。！？!?.，,；;\s]*$", text)
+    if m:
+        tail = m.group(2).strip()
+        parts = ["".join(c for c in p.casefold() if c.isalnum()) for p in re.split(r"[,，、;；\s]+", tail)]
+        parts = [p for p in parts if p]
+        if len(parts) >= 2 and all(p in norm_items for p in parts):
+            return text[: m.start(1) + len(m.group(1).rstrip())].strip()
+    return text
+
+
 def is_context_echo(text: str, context: str) -> bool:
     def normalize(value: str) -> str:
         return "".join(char for char in value.casefold() if char.isalnum())
@@ -311,6 +331,8 @@ class VoiceInput:
             text = (data.get("text") or "").strip()
             if is_context_echo(text, context):
                 text = ""
+            else:
+                text = strip_trailing_context_echo(text, context)
         except Exception as exc:
             self.overlay.show(f"❌ 连接识别服务失败: {exc.__class__.__name__}", "#EF4444", 2500)
             return

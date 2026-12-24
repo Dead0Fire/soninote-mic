@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import difflib
 import json
 import logging
 import os
@@ -33,16 +34,20 @@ HTTP = requests.Session()
 HTTP.trust_env = False  # never send localhost traffic through Clash
 
 CLEAN_SYSTEM = (
-    "你是中文听写清理器。输入是中文口语转写，输出同一句话的简体中文版本：只删掉语气词（嗯、呃、啊、吧、呢）、"
-    "口头禅（那个、就是、就是说、然后、对）和重复词。不要翻译，不要总结，不要改写，保留英文单词。只输出清理后的中文。"
+    "你是中文听写去口头禅工具，严禁改写或回答用户。输入是口语转写，只允许删除明显的停顿语气词（嗯、呃、额、啊、哦）"
+    "和重复卡顿词（如“然后然后”“那个那个”）。"
+    "绝对禁止：改动或互换“你/我/他/她/它”、删除整句或子句、删掉“吗/呢/吧”、把问句改成陈述句、总结、翻译、扩写、改变原意或语序。"
+    "如果没有明显语气词，必须原字原样输出。只输出清理后的文本。"
 )
 CLEAN_SHOTS = [
-    {"role": "user", "content": "嗯，那个，我们就是下周二，呃，开会吧。"},
-    {"role": "assistant", "content": "我们下周二开会。"},
+    {"role": "user", "content": "嗯，那个，我们下周二，呃，开会吧。"},
+    {"role": "assistant", "content": "我们下周二开会吧。"},
     {"role": "user", "content": "然后然后我用 Docker 部署了那个服务啊。"},
-    {"role": "assistant", "content": "我用 Docker 部署了服务。"},
+    {"role": "assistant", "content": "我用 Docker 部署了那个服务。"},
+    {"role": "user", "content": "呃，你给我查一下现在是什么状态呢？"},
+    {"role": "assistant", "content": "你给我查一下现在是什么状态呢？"},
 ]
-FILLER_HINT = re.compile(r"嗯|呃|额|啊|那个|就是|然后|这个这个|对对|吧|呢|哈")
+FILLER_HINT = re.compile(r"嗯|呃|额|啊|哦|那个那个|就是就是|然后然后|这个这个|对对")
 CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -98,17 +103,43 @@ def nn_clean(text: str, hotwords: list[str], session, base: str) -> str:
     return _run_clean(session, base.rstrip("/") + "/v1/chat/completions", text, hotwords, False, 6)
 
 
+def _clean_nopunct(text: str) -> str:
+    return re.sub(r"[\s，。！？、,；;：:.\"'“”‘’()（）]+", "", text)
+
+
 def acceptable(src: str, out: str, hotwords: list[str], finish: str | None) -> bool:
     if not out or finish == "length" or "<think>" in out:
         return False
-    if not (len(src) * 0.35 <= len(out) <= len(src) * 1.3 + 4):
+    # Never allow big deletions or expansions (old 0.35 allowed dropping 65% of the sentence!)
+    if not (len(src) * 0.72 <= len(out) <= len(src) * 1.12 + 2):
         return False
-    if len(CJK.findall(out)) < len(CJK.findall(src)) * 0.3:  # translated / summarised away
+    if len(CJK.findall(out)) < len(CJK.findall(src)) * 0.72:
         return False
-    known = src.lower() + " " + " ".join(hotwords).lower()
-    for word in re.findall(r"[A-Za-z]{3,}", out):  # no invented English words
-        if word.lower() not in known:
+    # Forbid pronoun flips ("你给我搜" -> "我给你搜" / "我将...")
+    for pron in ("你", "我", "他", "她", "它"):
+        if out.count(pron) != src.count(pron):
             return False
+    # Forbid turning questions into statements or dropping sentences
+    if len(re.findall(r"[？?]", out)) < len(re.findall(r"[？?]", src)):
+        return False
+    src_sents = [s for s in re.split(r"[。！？!?]+", src) if s.strip()]
+    out_sents = [s for s in re.split(r"[。！？!?]+", out) if s.strip()]
+    if len(out_sents) < len(src_sents):
+        return False
+    # Preserve English words and numbers strictly
+    known = src.lower() + " " + " ".join(hotwords).lower()
+    src_en = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+", src)]
+    out_en = [w.lower() for w in re.findall(r"[A-Za-z0-9_]+", out)]
+    if src_en != out_en:
+        for word in out_en:
+            if word not in known:
+                return False
+        if len(out_en) < len(src_en):
+            return False
+    # Must stay very close to source (pure filler cleanup, never a rewrite)
+    a, b = _clean_nopunct(src), _clean_nopunct(out)
+    if a and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.78:
+        return False
     return True
 
 

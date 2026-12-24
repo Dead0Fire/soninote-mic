@@ -11,7 +11,7 @@ import numpy as np
 import requests
 from scipy.signal import resample_poly
 
-from .voice_input import CONFIG_DIR, ROOT, correct_text, is_context_echo, profile, to_wav_bytes
+from .voice_input import CONFIG_DIR, ROOT, correct_text, is_context_echo, profile, strip_trailing_context_echo, to_wav_bytes
 
 INBOX = Path(os.environ["LOCALAPPDATA"]) / "SoniNote" / "inbox"
 
@@ -45,8 +45,17 @@ def share_markers():
 
 def clean(text):
     text = re.sub(r"[\r\n\x00-\x1f]+", " ", text.strip())
-    text = re.sub(r"(^|[，。！？、,])\s*(?:(?:嗯+|呃+|额+|那个|就是说|就是)[，、, ]+)+", r"\1", text)
-    text = re.sub(r"(然后|就是|我想|这个)(?:[，, ]*\1)+", r"\1", text)
+    # Strip leading hesitation fillers ("啊，就是...", "嗯，那个...", "呃...")
+    text = re.sub(r"^(?:(?:嗯+|呃+|额+|啊+|哦+|喔+|那个|就是说|就是)[，、, ]*)+", "", text)
+    # Strip inline isolated hesitation syllables surrounded by commas/spaces
+    text = re.sub(r"([，。！？、,；;])\s*(?:(?:嗯+|呃+|额+|啊+)[，、, ]+)+", r"\1", text)
+    text = re.sub(r"(?<=[，、,])\s*(?:嗯+|呃+|额+|那个|就是说)\s*(?=[，、,])", "", text)
+    # Collapse immediate repeated filler words / short stutters
+    text = re.sub(r"(然后|就是|我想|这个|那个|所以)(?:[，, ]*\1)+", r"\1", text)
+    # Clean duplicated/orphaned punctuation after deletions
+    text = re.sub(r"([，、,])\s*[，、,]+", r"\1", text)
+    text = re.sub(r"([。！？])\s*[，、,]+", r"\1", text)
+    text = re.sub(r"^[，、,；;\s]+", "", text)
     for old, new in profile().get("replacements", {}).items():
         if old:
             text = text.replace(old, new)
@@ -64,7 +73,9 @@ def transcribe(audio):
                               timeout=(1.5, 90))
         result.raise_for_status()
         text = result.json()["text"].strip()
-        return "" if is_context_echo(text, context) else text
+        if is_context_echo(text, context):
+            return ""
+        return strip_trailing_context_echo(text, context)
 
 
 def correct_transcript(text):

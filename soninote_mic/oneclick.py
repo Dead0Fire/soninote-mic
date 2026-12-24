@@ -175,15 +175,7 @@ def deliver(utterance, target, ui):
     try:
         raw, via_nn = recognize(audio, pcm16k)
         hot = load_profile().get("hotwords", [])
-        text = clean(raw)
-        if via_nn:
-            text = correct_transcript(text)
-            session, base = client()
-            with session:
-                text = nn_clean(text, hot, session, base)
-        else:
-            text = llm.clean(text, hot, punctuate=True)  # local llama-server, started on demand
-        text = expand_shortcuts(text)
+        text = expand_shortcuts(clean(raw))
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
         if not text:
