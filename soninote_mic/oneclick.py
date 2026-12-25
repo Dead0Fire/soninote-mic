@@ -655,9 +655,7 @@ class TrayPanel:
         self.listener = mouse.Listener(win32_event_filter=self.mouse_event)
         self.listener.start()
         self.bar = DictationBar()
-        self.live_swap = LiveSwapCorrector(
-            on_fix=lambda a, b: self.bar.show(f"换位纠错：{a} → {b}", "#166534", 900)
-        )
+        self.live_swap = LiveSwapCorrector(on_fix=None)
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
             "<ctrl>+<alt>+m": lambda: threading.Thread(target=self._toggle_mic, daemon=True).start(),
@@ -857,7 +855,6 @@ class TrayPanel:
             fixed, changes = swapfix.fix_text(selected)
             if changes:
                 type_text(fixed)
-                self.bar.show("换位纠错：" + "、".join(f"{a}→{b}" for a, b in changes[:6]), "#166534", 1800)
             else:
                 if auto_selected:
                     kb.press(keyboard.Key.right)
