@@ -367,7 +367,7 @@ class Card(SoniNoteMicBridge):
 
     async def capture(self):
         self.trigger.clear()
-        self.active = Utterance(sr=48000, quiet_limit=0.60)
+        self.active = Utterance(sr=48000, quiet_limit=0.80)
         self.finishing = False
         self.ui.cancel_dictation.clear()
         self.ui.stop_dictation_now.clear()
