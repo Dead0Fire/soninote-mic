@@ -97,8 +97,9 @@ class Utterance:
         # Streaming prefix freeze state (prevents O(T^2) preview lag on long utterances)
         self.committed_samples = 0
         self.committed_text = ""
-        # Latest live preview cache for zero-wait final delivery when trailing audio is silent
+        # Latest live preview cache for zero-wait final delivery when no new speech occurred
         self.last_preview_sample = 0
+        self.last_preview_speech = 0.0
         self.last_preview_text = ""
 
     def _to_16k_incremental(self, pcm: np.ndarray) -> np.ndarray:
@@ -166,28 +167,31 @@ class Utterance:
             self.committed_samples = new_sample_end
             self.committed_text = (self.committed_text + piece) if self.committed_text else piece
 
-    def record_preview(self, end_sample: int, full_text: str) -> None:
+    def record_preview(self, end_sample: int, speech_sec: float, full_text: str) -> None:
         text = (full_text or "").strip()
         if not text:
             return
         with self.lock:
             if end_sample >= self.last_preview_sample:
                 self.last_preview_sample = end_sample
+                self.last_preview_speech = speech_sec
                 self.last_preview_text = text
 
     def reusable_preview(self) -> str | None:
-        """Return cached preview text if no speech occurred after last_preview_sample."""
+        """Return cached preview text if no new speech occurred after it."""
         with self.lock:
-            if not self.last_preview_text or self.last_preview_sample <= 0 or not self._pcm16k_chunks:
+            if not self.last_preview_text or self.last_preview_sample <= 0:
+                return None
+            if (self.speech - self.last_preview_speech) < 0.04:
+                return self.last_preview_text
+            if not self._pcm16k_chunks:
                 return None
             full = np.concatenate(self._pcm16k_chunks)
             if len(self._pcm16k_chunks) > 32:
                 self._pcm16k_chunks = [full]
             trailing = full[self.last_preview_sample :]
             cached = self.last_preview_text
-        if trailing.size < 1600:
-            return cached
-        if float(np.sqrt(np.mean(trailing ** 2))) < 0.0025:
+        if trailing.size < 1600 or float(np.sqrt(np.mean(trailing ** 2))) < 0.0025:
             return cached
         return None
 
@@ -199,15 +203,20 @@ def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: Dicta
     prev_text = ""
     local_committed = ""
     last_end_sample = 0
-    while not stop_evt.wait(0.35):
+    last_preview_speech = 0.0
+    while not stop_evt.wait(0.45):
         if time.monotonic() < NN_DOWN_UNTIL:
             continue
-        if utterance.speech < 0.25:
+        cur_speech = utterance.speech
+        if cur_speech < 0.25:
+            continue
+        # Never re-query during silence once the latest speech has already been previewed
+        if cur_speech <= last_preview_speech + 0.02:
             continue
         pcm16k, end_sample, quiet_sec, frozen_prefix = utterance.uncommitted_snapshot()
         new_samples = end_sample - last_end_sample
-        ready_after_pause = quiet_sec >= 0.25 and end_sample > utterance.last_preview_sample
-        if pcm16k is None or pcm16k.size < 4800 or (new_samples < 4800 and not ready_after_pause):
+        ready_after_pause = quiet_sec >= 0.20
+        if pcm16k is None or pcm16k.size < 4800 or (new_samples < 6400 and not ready_after_pause):
             continue
         last_end_sample = end_sample
         try:
@@ -216,7 +225,8 @@ def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: Dicta
             continue
         if stop_evt.is_set() or not curr:
             continue
-        utterance.record_preview(end_sample, frozen_prefix + curr)
+        last_preview_speech = cur_speech
+        utterance.record_preview(end_sample, cur_speech, frozen_prefix + curr)
         # Freeze long uncommitted window at natural quiet pause (>=14s + 0.45s quiet) so preview never slows down
         uncommitted_sec = pcm16k.size / 16000.0
         if uncommitted_sec >= 14.0 and quiet_sec >= 0.45:
