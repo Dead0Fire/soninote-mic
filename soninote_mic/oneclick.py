@@ -17,7 +17,7 @@ import requests
 from bleak import BleakClient
 from PIL import Image, ImageDraw
 from pynput import keyboard, mouse
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
 
 from . import protocol as P
 from .app import SoniNoteMicBridge, OpusDecoder48k
@@ -77,65 +77,130 @@ def signal_stop(timeout: float = 8.0) -> bool:
     return False
 
 
+_DECIM_SOS = butter(4, 7200.0 / 24000.0, btype="low", output="sos")
+
+
 class Utterance:
-    def __init__(self, sr: int = 48000, quiet_limit: float = 1.0):
+    """Incremental 16kHz utterance buffer with streaming prefix-commit support for long dictation."""
+
+    def __init__(self, sr: int = 48000, quiet_limit: float = 1.0, max_seconds: float = 180.0):
         self.sr = sr
         self.quiet_limit = quiet_limit
-        self.audio = []
+        self.max_seconds = max_seconds
+        self._pcm16k_chunks: list[np.ndarray] = []
+        self._total_16k = 0
+        self._decim_zi = sosfilt_zi(_DECIM_SOS) * 0.0 if sr == 48000 else None
+        self._decim_phase = 0
         self.lock = threading.Lock()
         self.seconds = self.quiet = self.speech = 0.0
         self.noise = 0.0015
+        # Streaming prefix freeze state (prevents O(T^2) preview lag on long utterances)
+        self.committed_samples = 0
+        self.committed_text = ""
+
+    def _to_16k_incremental(self, pcm: np.ndarray) -> np.ndarray:
+        if self.sr == 16000:
+            return pcm.astype(np.float32, copy=True)
+        if self.sr == 48000:
+            filtered, self._decim_zi = sosfilt(_DECIM_SOS, pcm.astype(np.float32, copy=False), zi=self._decim_zi)
+            out = filtered[self._decim_phase :: 3].astype(np.float32, copy=True)
+            self._decim_phase = (3 - ((filtered.size - self._decim_phase) % 3)) % 3
+            return out
+        return resample_poly(pcm, 16000, self.sr).astype(np.float32)
 
     def push(self, pcm):
+        pcm16 = self._to_16k_incremental(pcm)
         with self.lock:
-            self.audio.append(pcm)
+            if pcm16.size:
+                self._pcm16k_chunks.append(pcm16)
+                self._total_16k += pcm16.size
             length = len(pcm) / self.sr
             self.seconds += length
             rms = float(np.sqrt(np.mean(pcm ** 2)))
-            if rms > max(0.004, self.noise * 3):
+            thresh = max(0.004, min(0.025, self.noise * 3.0))
+            if rms > thresh:
                 self.speech += length
-                self.quiet = 0
+                self.quiet = 0.0
             else:
-                self.noise = 0.98 * self.noise + 0.02 * rms
+                self.noise = min(0.01, 0.98 * self.noise + 0.02 * rms)
                 self.quiet += length
-            return (self.speech >= 0.16 and self.quiet >= self.quiet_limit) or self.seconds >= 55 or (
-                self.speech < 0.16 and self.seconds > 10)
+            return (
+                (self.speech >= 0.16 and self.quiet >= self.quiet_limit)
+                or self.seconds >= self.max_seconds
+                or (self.speech < 0.16 and self.seconds > 10.0)
+            )
 
-    def snapshot_pcm16k(self) -> np.ndarray | None:
+    def snapshot_pcm16k(self, from_sample: int = 0) -> tuple[np.ndarray | None, int]:
         with self.lock:
-            if not self.audio:
-                return None
-            raw = np.concatenate(self.audio)
-        if self.sr == 16000:
-            return raw.astype(np.float32)
-        return resample_poly(raw, 1, 3).astype(np.float32)
+            if not self._pcm16k_chunks or self._total_16k <= from_sample:
+                return None, self._total_16k
+            full = np.concatenate(self._pcm16k_chunks)
+            # Compact chunk list periodically so memory & concat stay O(1)
+            if len(self._pcm16k_chunks) > 32:
+                self._pcm16k_chunks = [full]
+            total = full.size
+            return (full[from_sample:].copy() if from_sample > 0 else full.copy()), total
+
+    def uncommitted_snapshot(self) -> tuple[np.ndarray | None, int, float, str]:
+        with self.lock:
+            start = self.committed_samples
+            quiet = self.quiet
+            prefix = self.committed_text
+            if not self._pcm16k_chunks or self._total_16k <= start:
+                return None, self._total_16k, quiet, prefix
+            full = np.concatenate(self._pcm16k_chunks)
+            if len(self._pcm16k_chunks) > 32:
+                self._pcm16k_chunks = [full]
+            return full[start:].copy(), full.size, quiet, prefix
+
+    def commit_prefix(self, new_sample_end: int, text_piece: str) -> None:
+        piece = (text_piece or "").strip()
+        if not piece:
+            return
+        with self.lock:
+            if new_sample_end <= self.committed_samples:
+                return
+            self.committed_samples = new_sample_end
+            self.committed_text = (self.committed_text + piece) if self.committed_text else piece
 
 
 def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: DictationBar, is_system: bool):
-    """Periodically re-transcribe the growing utterance on nn (~0.24s) for live HUD preview."""
+    """Low-latency streaming preview (~120ms on nn) with automatic prefix freeze on long utterances."""
     color = "#4338CA" if is_system else "#B45309"
-    prefix = "🔊 " if is_system else "🎙 "
+    prefix_icon = "🔊 " if is_system else "🎙 "
     prev_text = ""
-    committed = ""
-    last_sec = 0.0
-    while not stop_evt.wait(0.85):
+    local_committed = ""
+    last_end_sample = 0
+    while not stop_evt.wait(0.55):
         if time.monotonic() < NN_DOWN_UNTIL:
             continue
-        if utterance.speech < 0.25 or utterance.seconds - last_sec < 0.6:
+        if utterance.speech < 0.25:
             continue
-        pcm16k = utterance.snapshot_pcm16k()
-        if pcm16k is None or pcm16k.size < 4800:
+        pcm16k, end_sample, quiet_sec, frozen_prefix = utterance.uncommitted_snapshot()
+        if pcm16k is None or pcm16k.size < 4800 or (end_sample - last_end_sample) < 6400:
             continue
-        last_sec = utterance.seconds
+        last_end_sample = end_sample
         try:
-            curr = transcribe(to_wav_bytes(pcm16k, 16000))
+            curr = transcribe(to_wav_bytes(pcm16k, 16000), preview=True)
         except Exception:
             continue
         if stop_evt.is_set() or not curr:
             continue
-        committed, tail = split_stable_preview(prev_text, curr, committed)
+        # Freeze long uncommitted window at natural quiet pause (>=14s + 0.45s quiet) so preview never slows down
+        uncommitted_sec = pcm16k.size / 16000.0
+        if uncommitted_sec >= 14.0 and quiet_sec >= 0.45:
+            utterance.commit_prefix(end_sample, curr)
+            frozen_prefix = utterance.committed_text
+            prev_text = ""
+            local_committed = ""
+            shown_c = (prefix_icon + frozen_prefix)[-70:]
+            bar.show_live(shown_c, "", color)
+            continue
+
+        local_committed, tail = split_stable_preview(prev_text, curr, local_committed)
         prev_text = curr
-        shown_c = (prefix + committed)[-70:] if committed else prefix
+        full_committed = frozen_prefix + local_committed
+        shown_c = (prefix_icon + full_committed)[-70:] if full_committed else prefix_icon
         shown_t = tail[-45:]
         bar.show_live(shown_c, shown_t, color)
 
@@ -144,11 +209,11 @@ NN_DOWN_UNTIL = 0.0
 
 
 def recognize(audio, pcm16k):
-    """nn Qwen3-ASR first; local SenseVoice-Small when nn is unreachable."""
+    """nn ASR first; local SenseVoice-Small when nn is unreachable."""
     global NN_DOWN_UNTIL
     if time.monotonic() >= NN_DOWN_UNTIL:
         try:
-            return transcribe(audio), True
+            return transcribe(audio, preview=False), True
         except (requests.ConnectionError, requests.Timeout) as error:
             log.warning("nn ASR unreachable, using local ASR: %s", error)
             NN_DOWN_UNTIL = time.monotonic() + 60
@@ -163,14 +228,26 @@ def deliver(utterance, target, ui):
         status("没听清", "#52525B")
         bar.show("没听清", "#52525B", 1200)
         return
-    pcm16k = utterance.snapshot_pcm16k()
-    if pcm16k is None:
+    tail_pcm, _end_sample, _quiet, frozen_prefix = utterance.uncommitted_snapshot()
+    full_pcm, _ = utterance.snapshot_pcm16k(0)
+    if full_pcm is None:
         return
-    audio = to_wav_bytes(pcm16k, 16000)
     status("转写中…", "#B45309")
     bar.show("转写中…", "#B45309")
     try:
-        raw, via_nn = recognize(audio, pcm16k)
+        # If long utterance already froze prefix and trailing tail is silent/tiny, skip redundant inference
+        tail_has_speech = (
+            tail_pcm is not None
+            and tail_pcm.size >= 3200
+            and float(np.sqrt(np.mean(tail_pcm ** 2))) >= 0.0025
+        )
+        if frozen_prefix and not tail_has_speech:
+            raw, via_nn = frozen_prefix, True
+        elif frozen_prefix and tail_pcm is not None:
+            tail_raw, via_nn = recognize(to_wav_bytes(tail_pcm, 16000), tail_pcm)
+            raw = frozen_prefix + tail_raw
+        else:
+            raw, via_nn = recognize(to_wav_bytes(full_pcm, 16000), full_pcm)
         text = clean(raw)
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
@@ -190,7 +267,7 @@ def deliver(utterance, target, ui):
             bar.show("窗口已切换，已复制：" + text[:60], "#B45309", 2500)
     except Exception:
         log.exception("dictation failed")
-        atomic(INBOX / "last-dictation.retry", audio)
+        atomic(INBOX / "last-dictation.retry", to_wav_bytes(full_pcm, 16000))
         status("转写失败 · 已暂存", "#B91C1C")
         bar.show("转写失败 · 已暂存", "#B91C1C", 2500)
 

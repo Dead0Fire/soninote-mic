@@ -29,6 +29,8 @@ import requests
 import sounddevice as sd
 from pynput import keyboard
 
+from .itn import polish_text
+
 ROOT = Path(__file__).resolve().parents[1]
 USER_CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", ROOT)) / "SoniNote" / "config"
 CONFIG_DIR = USER_CONFIG_DIR if (USER_CONFIG_DIR / "voice_service.json").is_file() else ROOT
@@ -330,7 +332,7 @@ class VoiceInput:
             if is_context_echo(text, context):
                 text = ""
             else:
-                text = strip_trailing_context_echo(text, context)
+                text = polish_text(strip_trailing_context_echo(text, context))
         except Exception as exc:
             self.overlay.show(f"❌ 连接识别服务失败: {exc.__class__.__name__}", "#EF4444", 2500)
             return
@@ -349,7 +351,7 @@ class VoiceInput:
 def start_tunnel(host: str, port: int, ssh_config: Path | None, correction_port: int | None) -> Optional[subprocess.Popen]:
     url = f"http://127.0.0.1:{port}/health"
     try:
-        if HTTP.get(url, timeout=1).json().get("model") == "Qwen3-ASR-1.7B":
+        if HTTP.get(url, timeout=1).json().get("ok"):
             return None
     except (requests.RequestException, ValueError):
         pass
@@ -364,7 +366,7 @@ def start_tunnel(host: str, port: int, ssh_config: Path | None, correction_port:
     )
     for _ in range(40):
         try:
-            if HTTP.get(url, timeout=0.8).json().get("model") == "Qwen3-ASR-1.7B":
+            if HTTP.get(url, timeout=0.8).json().get("ok"):
                 return proc
         except (requests.RequestException, ValueError):
             pass

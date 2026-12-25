@@ -1,7 +1,9 @@
 """Local audio inbox. Keep original transcripts even if the editor is offline."""
 import json
+import math
 import os
 import re
+import threading
 import time
 import wave
 from datetime import datetime
@@ -11,9 +13,11 @@ import numpy as np
 import requests
 from scipy.signal import resample_poly
 
+from .itn import polish_text
 from .voice_input import CONFIG_DIR, ROOT, correct_text, is_context_echo, profile, strip_trailing_context_echo, to_wav_bytes
 
 INBOX = Path(os.environ["LOCALAPPDATA"]) / "SoniNote" / "inbox"
+_TLS = threading.local()
 
 
 def client():
@@ -23,6 +27,23 @@ def client():
     session.verify = str(CONFIG_DIR / config["certificate"])
     session.headers["Authorization"] = "Bearer " + (CONFIG_DIR / config["token_file"]).read_text().strip()
     return session, config["server"].rstrip("/")
+
+
+def _cached_client():
+    """Per-thread persistent HTTPS session to avoid repeated TLS handshakes on live previews."""
+    cfg_path = CONFIG_DIR / "voice_service.json"
+    mtime = cfg_path.stat().st_mtime
+    cached = getattr(_TLS, "client", None)
+    if cached and cached[0] == mtime:
+        return cached[1], cached[2]
+    if cached:
+        try:
+            cached[1].close()
+        except Exception:
+            pass
+    session, base = client()
+    _TLS.client = (mtime, session, base)
+    return session, base
 
 
 def share_markers():
@@ -45,6 +66,7 @@ def share_markers():
 
 def clean(text):
     text = re.sub(r"[\r\n\x00-\x1f]+", " ", text.strip())
+    text = polish_text(text)
     # Strip leading hesitation fillers ("啊，就是...", "嗯，那个...", "呃...")
     text = re.sub(r"^(?:(?:嗯+|呃+|额+|啊+|哦+|喔+|那个|就是说|就是)[，、, ]*)+", "", text)
     # Strip inline isolated hesitation syllables surrounded by commas/spaces
@@ -59,14 +81,23 @@ def clean(text):
     return " ".join(text.splitlines()).strip()
 
 
-def transcribe(audio):
-    session, base = client()
-    with session:
-        result = session.post(base + "/transcribe", files={"file": ("voice.wav", audio, "audio/wav")},
-                              data={"language": "Chinese", "context": ""},
-                              timeout=(1.5, 90))
-        result.raise_for_status()
-        return result.json()["text"].strip()
+def transcribe(audio, preview: bool = False):
+    session, base = _cached_client()
+    timeout = (1.5, 4.0) if preview else (1.5, 90.0)
+    data = {"language": "Chinese", "context": ""}
+    if preview:
+        data["preview"] = "1"
+    result = session.post(
+        base + "/transcribe",
+        files={"file": ("voice.wav", audio, "audio/wav")},
+        data=data,
+        timeout=timeout,
+    )
+    result.raise_for_status()
+    payload = result.json()
+    if payload.get("skipped"):
+        return ""
+    return (payload.get("text") or "").strip()
 
 
 def correct_transcript(text):
@@ -92,17 +123,58 @@ def atomic(path, data):
     tmp.replace(path)
 
 
+def _split_pcm_smart(pcm16k: np.ndarray, target_s: float = 28.0, max_s: float = 33.0, search_s: float = 6.0):
+    """Split long 16kHz mono audio at the quietest sustained silence valley near target_s."""
+    sr = 16000
+    total = pcm16k.size
+    max_samples = int(max_s * sr)
+    if total <= max_samples:
+        if total >= int(0.2 * sr):
+            yield pcm16k
+        return
+    target_samples = int(target_s * sr)
+    search_samples = int(search_s * sr)
+    frame = int(0.025 * sr)
+    smooth = 5
+    idx = 0
+    while idx < total:
+        if total - idx <= max_samples:
+            seg = pcm16k[idx:total]
+            if seg.size >= int(0.2 * sr):
+                yield seg
+            break
+        s_start = max(idx + int(8.0 * sr), idx + target_samples - search_samples)
+        s_end = min(total, idx + max_samples)
+        window = pcm16k[s_start:s_end]
+        n_frames = window.size // frame
+        if n_frames <= smooth:
+            split = min(total, idx + target_samples)
+        else:
+            frames = window[: n_frames * frame].reshape(n_frames, frame)
+            rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+            smoothed = np.convolve(rms, np.ones(smooth, dtype=np.float32) / smooth, mode="valid")
+            best_f = int(np.argmin(smoothed)) + smooth // 2
+            split = s_start + best_f * frame + frame // 2
+        split = max(idx + int(1.0 * sr), min(split, total))
+        yield pcm16k[idx:split]
+        idx = split
+
+
 def audio_parts(path):
     with wave.open(str(path), "rb") as src:
         if src.getsampwidth() != 2:
             raise ValueError("录音格式需要 16 位 PCM")
         rate = src.getframerate()
-        while True:
-            raw = src.readframes(22 * rate)
-            if not raw:
-                break
-            mono = np.frombuffer(raw, dtype="<i2").reshape(-1, src.getnchannels()).mean(axis=1) / 32768
-            yield to_wav_bytes(resample_poly(mono, 16000, rate), 16000)
+        n_ch = src.getnchannels()
+        raw = src.readframes(src.getnframes())
+    if not raw:
+        return
+    mono = np.frombuffer(raw, dtype="<i2").reshape(-1, n_ch).mean(axis=1).astype(np.float32) / 32768.0
+    if rate != 16000:
+        g = math.gcd(rate, 16000)
+        mono = resample_poly(mono, 16000 // g, rate // g).astype(np.float32)
+    for seg in _split_pcm_smart(mono):
+        yield to_wav_bytes(seg, 16000)
 
 
 def process(path, folder):
