@@ -96,6 +96,7 @@ class Utterance:
         self.noise: float | None = None
         self.peak_speech_rms = 0.0
         self._speech_streak = 0
+        self.has_started_speaking = False
         # Streaming prefix freeze state (prevents O(T^2) preview lag on long utterances)
         self.committed_samples = 0
         self.committed_text = ""
@@ -133,20 +134,26 @@ class Utterance:
                     self.noise = min(0.015, 0.975 * self.noise + 0.025 * rms)
             thresh = max(0.0055, min(0.022, self.noise * 2.2))
             if rms > thresh:
-                self._speech_streak += 1
-                self.speech += length
-                # Ignore isolated 1-frame (20ms) click/tap glitches during a pause
-                if self._speech_streak >= 2 or self.quiet < 0.25:
-                    self.quiet = 0.0
+                # Ignore first 0.30s after click so the mouse-click sound never arms auto-stop
+                if self.seconds > 0.30:
+                    self._speech_streak += 1
+                    self.speech += length
+                    if self._speech_streak >= 6 or self.speech >= 0.32:
+                        self.has_started_speaking = True
+                    # Ignore isolated 1-frame (20ms) click/tap glitches during a pause
+                    if self._speech_streak >= 2 or self.quiet < 0.25:
+                        self.quiet = 0.0
+                    else:
+                        self.quiet += length
                 else:
-                    self.quiet += length
+                    self.quiet = 0.0
             else:
                 self._speech_streak = 0
                 self.quiet += length
             return (
-                (self.speech >= 0.16 and self.quiet >= self.quiet_limit)
+                (self.has_started_speaking and self.quiet >= self.quiet_limit)
                 or self.seconds >= self.max_seconds
-                or (self.speech < 0.16 and self.seconds > 10.0)
+                or (not self.has_started_speaking and self.seconds > 10.0)
             )
 
     def snapshot_pcm16k(self, from_sample: int = 0) -> tuple[np.ndarray | None, int]:
