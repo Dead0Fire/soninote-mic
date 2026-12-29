@@ -124,27 +124,24 @@ class Utterance:
             self.seconds += length
             rms = float(np.sqrt(np.mean(pcm ** 2)))
             if self.noise is None:
-                self.noise = min(rms, 0.02)
+                self.noise = min(rms, 0.015)
             else:
                 # Continuously track ambient noise floor (never deadlocks if room noise > initial floor)
                 if rms < self.noise:
                     self.noise = 0.85 * self.noise + 0.15 * rms
-                elif rms < max(0.025, self.noise * 2.2):
-                    self.noise = min(0.025, 0.97 * self.noise + 0.03 * rms)
-            thresh = max(0.008, min(0.045, max(self.noise * 2.6, self.peak_speech_rms * 0.12)))
+                elif rms < max(0.018, self.noise * 2.0):
+                    self.noise = min(0.015, 0.975 * self.noise + 0.025 * rms)
+            thresh = max(0.0055, min(0.022, self.noise * 2.2))
             if rms > thresh:
                 self._speech_streak += 1
                 self.speech += length
-                if rms > self.peak_speech_rms:
-                    self.peak_speech_rms = rms
-                # Ignore isolated 1-frame (20ms) click/tap glitches so they don't reset pause timer
-                if self._speech_streak >= 2 or self.quiet < 0.15:
+                # Ignore isolated 1-frame (20ms) click/tap glitches during a pause
+                if self._speech_streak >= 2 or self.quiet < 0.25:
                     self.quiet = 0.0
                 else:
                     self.quiet += length
             else:
                 self._speech_streak = 0
-                self.peak_speech_rms *= 0.995
                 self.quiet += length
             return (
                 (self.speech >= 0.16 and self.quiet >= self.quiet_limit)
@@ -395,7 +392,7 @@ class Card(SoniNoteMicBridge):
 
     async def capture(self):
         self.trigger.clear()
-        self.active = Utterance(sr=48000, quiet_limit=0.80)
+        self.active = Utterance(sr=48000, quiet_limit=0.90)
         self.finishing = False
         self.ui.cancel_dictation.clear()
         self.ui.stop_dictation_now.clear()
