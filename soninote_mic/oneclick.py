@@ -93,7 +93,9 @@ class Utterance:
         self._decim_phase = 0
         self.lock = threading.Lock()
         self.seconds = self.quiet = self.speech = 0.0
-        self.noise = 0.0015
+        self.noise: float | None = None
+        self.peak_speech_rms = 0.0
+        self._speech_streak = 0
         # Streaming prefix freeze state (prevents O(T^2) preview lag on long utterances)
         self.committed_samples = 0
         self.committed_text = ""
@@ -121,12 +123,28 @@ class Utterance:
             length = len(pcm) / self.sr
             self.seconds += length
             rms = float(np.sqrt(np.mean(pcm ** 2)))
-            thresh = max(0.004, min(0.025, self.noise * 3.0))
-            if rms > thresh:
-                self.speech += length
-                self.quiet = 0.0
+            if self.noise is None:
+                self.noise = min(rms, 0.02)
             else:
-                self.noise = min(0.01, 0.98 * self.noise + 0.02 * rms)
+                # Continuously track ambient noise floor (never deadlocks if room noise > initial floor)
+                if rms < self.noise:
+                    self.noise = 0.85 * self.noise + 0.15 * rms
+                elif rms < max(0.025, self.noise * 2.2):
+                    self.noise = min(0.025, 0.97 * self.noise + 0.03 * rms)
+            thresh = max(0.008, min(0.045, max(self.noise * 2.6, self.peak_speech_rms * 0.12)))
+            if rms > thresh:
+                self._speech_streak += 1
+                self.speech += length
+                if rms > self.peak_speech_rms:
+                    self.peak_speech_rms = rms
+                # Ignore isolated 1-frame (20ms) click/tap glitches so they don't reset pause timer
+                if self._speech_streak >= 2 or self.quiet < 0.15:
+                    self.quiet = 0.0
+                else:
+                    self.quiet += length
+            else:
+                self._speech_streak = 0
+                self.peak_speech_rms *= 0.995
                 self.quiet += length
             return (
                 (self.speech >= 0.16 and self.quiet >= self.quiet_limit)
