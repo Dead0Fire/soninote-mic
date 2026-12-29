@@ -211,6 +211,32 @@ class Utterance:
         return None
 
 
+def normalize_for_asr(pcm16k: np.ndarray) -> np.ndarray:
+    """Boost quiet/whispered speech cleanly before sending to ASR without clipping."""
+    x = np.asarray(pcm16k, dtype=np.float32)
+    if x.size < 320:
+        return x
+    x = x - float(np.mean(x))
+    # Estimate speech loudness using top 25% of 20ms frame RMS values (ignores silence)
+    n_frames = x.size // 320
+    if n_frames >= 2:
+        frames = x[: n_frames * 320].reshape(n_frames, 320)
+        frms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        active_rms = float(np.percentile(frms, 80))
+    else:
+        active_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    if active_rms < 0.0012:
+        return x
+    # Target -16 dBFS (~0.158 RMS), allow up to +26 dB boost for very quiet speech
+    gain = min(20.0, 0.158 / active_rms)
+    if gain > 1.05:
+        x = x * gain
+    peak = float(np.max(np.abs(x)))
+    if peak > 0.90:
+        x = 0.90 * np.tanh(x / 0.90)
+    return x.astype(np.float32)
+
+
 def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: DictationBar, is_system: bool):
     """Low-latency streaming preview (~120ms on nn) with automatic prefix freeze on long utterances."""
     color = "#4338CA" if is_system else "#B45309"
@@ -235,7 +261,7 @@ def run_live_preview(utterance: Utterance, stop_evt: threading.Event, bar: Dicta
             continue
         last_end_sample = end_sample
         try:
-            curr = transcribe(to_wav_bytes(pcm16k, 16000), preview=True)
+            curr = transcribe(to_wav_bytes(normalize_for_asr(pcm16k), 16000), preview=True)
         except Exception:
             continue
         if stop_evt.is_set() or not curr:
@@ -303,10 +329,12 @@ def deliver(utterance, target, ui):
         elif frozen_prefix and not tail_has_speech:
             raw, via_nn = frozen_prefix, True
         elif frozen_prefix and tail_pcm is not None:
-            tail_raw, via_nn = recognize(to_wav_bytes(tail_pcm, 16000), tail_pcm)
+            norm_tail = normalize_for_asr(tail_pcm)
+            tail_raw, via_nn = recognize(to_wav_bytes(norm_tail, 16000), norm_tail)
             raw = frozen_prefix + tail_raw
         else:
-            raw, via_nn = recognize(to_wav_bytes(full_pcm, 16000), full_pcm)
+            norm_full = normalize_for_asr(full_pcm)
+            raw, via_nn = recognize(to_wav_bytes(norm_full, 16000), norm_full)
         text = clean(raw)
         log.info("dictation via %s: %r -> %r", "nn" if via_nn else "local", raw, text)
         source = "" if via_nn else "（本机识别）"
@@ -631,6 +659,11 @@ class Card(SoniNoteMicBridge):
                         await client.start_notify(P.CHAR_NOTIFY_KEY, self.key_data)
                     except Exception:
                         log.exception("AE23 unavailable")
+                    # Ensure recorder hardware gain is set to max (3) for quiet speech pickup
+                    try:
+                        await self._request(client, P.TYPE_KEY, P.KEY_SET_GAIN, P.KEY_SET_GAIN_RESP, bytes([3]))
+                    except Exception:
+                        pass
                     state = await self._request(client, P.TYPE_KEY, P.KEY_GET_STATE, P.KEY_STATE_RESP)
                     while state and state.body[:1] in (b"\x01", b"\x03") and not self.ui.stop.is_set() and not self.trigger.is_set():
                         self.ui.status("录音卡正在离线录音\n等待结束后再连接", "#991B1B")
