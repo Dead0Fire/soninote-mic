@@ -702,6 +702,8 @@ class TrayPanel:
         self.status_text = "耳机麦克风待命 · 中键听写"
         self.status_color = "#166534"
         self.middle_down = False
+        self.middle_down_ts = 0.0
+        self._started_on_middle_down = False
         self.loop = None
         self.audio_source = "local_mic"  # "local_mic" (wired/default mic), "system" (loopback), or "card" (BLE)
         self.sys_busy = False
@@ -836,7 +838,8 @@ class TrayPanel:
 
         def on_audio(indata, _frames, _time_info, _status):
             mono = indata[:, 0].copy() if indata.ndim > 1 else indata.reshape(-1).copy()
-            if utt.push(mono):
+            # While holding middle mouse (push-to-talk), never auto-stop on silence
+            if utt.push(mono) and not self.middle_down:
                 done.set()
 
         preview_stop = threading.Event()
@@ -849,7 +852,7 @@ class TrayPanel:
             stream.start()
             log.info("local mic dictation started: %s (%d Hz)", dev_name, sr)
             self.status(f"听写中 ({dev_name[:16]})", "#B45309")
-            self.bar.show("🎧 听写中… 停顿上屏 · 再按立刻结束 · Esc 取消", "#B45309")
+            self.bar.show("🎧 听写中… 长按松手即上屏 · 短按停顿上屏 · Esc 取消", "#B45309")
             threading.Thread(
                 target=run_live_preview, args=(utt, preview_stop, self.bar, False), daemon=True
             ).start()
@@ -1044,14 +1047,22 @@ class TrayPanel:
     def mouse_event(self, message, data):
         # Keep scrolling, navigation buttons and modified clicks native.
         if message == 0x0208 and self.middle_down:
+            held = time.monotonic() - self.middle_down_ts
+            started = self._started_on_middle_down
             self.middle_down = False
+            self._started_on_middle_down = False
+            if started and held >= 0.40 and ((self.card and self.card.active) or self.sys_busy):
+                self.stop_dictation_now.set()
             self.listener.suppress_event()
+            return
         if message != 0x0207 or self.stop.is_set():
             return False
         if any(user.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
             return False
         if self.audio_source in ("local_mic", "system"):
             self.middle_down = True
+            self.middle_down_ts = time.monotonic()
+            self._started_on_middle_down = not self.sys_busy
             threading.Thread(target=self._toggle_dictation, daemon=True).start()
             self.listener.suppress_event()
             return
