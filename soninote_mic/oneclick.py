@@ -787,7 +787,7 @@ class TrayPanel:
 
     @staticmethod
     def _pick_local_mic() -> tuple[int | None, str, int]:
-        """Refresh PortAudio device list so hot-plugged headsets are detected immediately."""
+        """Refresh PortAudio device list and prefer wired 48kHz headset mic over Bluetooth HFP."""
         try:
             sd._terminate()
             sd._initialize()
@@ -795,20 +795,32 @@ class TrayPanel:
             pass
         devices = sd.query_devices()
         apis = sd.query_hostapis()
+        wasapi_in = [
+            (i, d, int(d["default_samplerate"]))
+            for i, d in enumerate(devices)
+            if d["max_input_channels"] > 0 and "wasapi" in apis[d["hostapi"]]["name"].lower()
+            and "cable" not in d["name"].lower() and "todesk" not in d["name"].lower()
+        ]
+        # 1. Prefer wired headset / external 48kHz mic (e.g. Senary Audio, USB mic) over 16kHz BT HFP & laptop array
+        for i, d, sr in wasapi_in:
+            low = d["name"].lower()
+            if sr >= 44100 and ("senary" in low or ("usb" in low and "array" not in low)):
+                return i, d["name"], sr
+        # 2. Current Windows default mic if it's high-rate (>=44.1kHz, not Bluetooth HFP)
         default_in = sd.default.device[0]
         def_name = devices[default_in]["name"] if (default_in is not None and default_in >= 0) else ""
-        # Prefer WASAPI matching the current Windows default mic name
-        if def_name and "cable" not in def_name.lower() and "todesk" not in def_name.lower():
-            for i, d in enumerate(devices):
-                if d["max_input_channels"] > 0 and d["name"] == def_name and "wasapi" in apis[d["hostapi"]]["name"].lower():
-                    return i, d["name"], int(d["default_samplerate"])
-            return default_in, def_name, int(devices[default_in]["default_samplerate"])
-        # Fallback: first real WASAPI microphone
-        for i, d in enumerate(devices):
-            low = d["name"].lower()
-            if d["max_input_channels"] > 0 and "wasapi" in apis[d["hostapi"]]["name"].lower():
-                if "cable" not in low and "todesk" not in low:
-                    return i, d["name"], int(d["default_samplerate"])
+        if def_name:
+            for i, d, sr in wasapi_in:
+                if d["name"] == def_name and sr >= 44100:
+                    return i, d["name"], sr
+        # 3. Any other >=44.1kHz physical WASAPI mic (e.g. laptop array mic)
+        for i, d, sr in wasapi_in:
+            if sr >= 44100:
+                return i, d["name"], sr
+        # 4. Last resort: any physical WASAPI mic (including 16kHz BT HFP)
+        if wasapi_in:
+            i, d, sr = wasapi_in[0]
+            return i, d["name"], sr
         return None, def_name or "默认麦克风", 48000
 
     def _capture_local_mic(self, target):
