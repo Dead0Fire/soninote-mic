@@ -10,9 +10,50 @@ import sqlite3
 from pathlib import Path
 
 ROOT = Path(os.environ["LOCALAPPDATA"]) / "SoniNote-Spelling"  # learned choices (preferences.sqlite)
+IGNORE_FILE = Path(os.environ["LOCALAPPDATA"]) / "SoniNote" / "config" / "swap_ignore.txt"
 DATA = Path(__file__).with_name("data") / "spelling.gz"
 _weights: dict | None = None
+_ignore_cache: tuple[float, set[str]] = (0.0, set())
 TOKEN = re.compile(r"(?<![a-zA-Z0-9_])[a-zA-Z]{3,18}(?![a-zA-Z0-9_])")
+
+# 3-letter lowercase strings are overwhelmingly acronyms/commands/variables (agy, pca, mcp, gpu, asr...).
+# Only auto-fix a tiny curated set of unmistakable 3-letter typos.
+SAFE_3LETTER = {
+    "teh": "the",
+    "hte": "the",
+    "adn": "and",
+    "nad": "and",
+    "yuo": "you",
+    "fro": "for",
+    "nto": "not",
+    "nwo": "now",
+    "hwo": "how",
+    "woh": "who",
+    "wsa": "was",
+    "hsa": "has",
+    "hda": "had",
+    "cna": "can",
+    "bue": "but",
+    "otu": "out",
+    "noe": "one",
+    "tiw": "two",
+}
+
+
+def _ignored_words() -> set[str]:
+    global _ignore_cache
+    try:
+        mtime = IGNORE_FILE.stat().st_mtime
+    except OSError:
+        return set()
+    if mtime != _ignore_cache[0]:
+        words = {
+            line.strip().lower()
+            for line in IGNORE_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        _ignore_cache = (mtime, words)
+    return _ignore_cache[1]
 
 
 def _load() -> dict:
@@ -31,18 +72,25 @@ def _db():
 
 
 def best(token: str, history: dict) -> str | None:
-    weights = _load()
     word = token.lower()
-    options = set()
-    for i in range(len(word) - 1):
-        other = word[:i] + word[i + 1] + word[i] + word[i + 2:]
-        if other != word and other in weights and (
-            word not in weights or other in history or weights[other] > 20 * weights[word]
-        ):
-            options.add(other)
-    if not options:
+    if word in _ignored_words():
         return None
-    pick = sorted(options, key=lambda o: (-history.get(o, 0), -weights[o], o))[0]
+    if len(word) == 3:
+        pick = SAFE_3LETTER.get(word)
+        if not pick:
+            return None
+    else:
+        weights = _load()
+        options = set()
+        for i in range(len(word) - 1):
+            other = word[:i] + word[i + 1] + word[i] + word[i + 2:]
+            if other != word and other in weights and (
+                word not in weights or other in history or weights[other] > 20 * weights[word]
+            ):
+                options.add(other)
+        if not options:
+            return None
+        pick = sorted(options, key=lambda o: (-history.get(o, 0), -weights[o], o))[0]
     if token.isupper():
         return pick.upper()
     if token.istitle():
