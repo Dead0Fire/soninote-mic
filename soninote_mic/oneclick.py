@@ -716,7 +716,6 @@ class TrayPanel:
         self.live_swap = LiveSwapCorrector(on_fix=None)
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
-            "<ctrl>+<alt>+m": lambda: threading.Thread(target=self._toggle_mic, daemon=True).start(),
             "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
             "<ctrl>+<alt>+k": lambda: threading.Thread(target=self._swapfix_selection, daemon=True).start(),
             "<esc>": self._on_esc,
@@ -730,18 +729,11 @@ class TrayPanel:
                 pystray.MenuItem(lambda _: "状态：" + self.status_text, None, enabled=False),
                 pystray.MenuItem("开始/结束听写（中键 / Ctrl+Alt+Space）", self._toggle_dictation, default=True),
                 pystray.MenuItem(
-                    lambda _: {
-                        "local_mic": "音频源：本机/耳机麦克风（Ctrl+Alt+S 切换）",
-                        "system": "音频源：电脑系统声音（Ctrl+Alt+S 切换）",
-                        "card": "音频源：SoniNote 蓝牙录音卡（Ctrl+Alt+S 切换）",
-                    }.get(self.audio_source, "音频源切换"),
+                    lambda _: "音频源：电脑系统声音（Ctrl+Alt+S 切回麦克风）"
+                    if self.audio_source == "system"
+                    else "音频源：本机/耳机麦克风（Ctrl+Alt+S 切系统声音）",
                     self._toggle_source,
                 ),
-                pystray.MenuItem(
-                    lambda _: "暂停蓝牙录音卡（Ctrl+Alt+M）" if self.mic_on.is_set() else "启用蓝牙录音卡（Ctrl+Alt+M）",
-                    self._toggle_mic,
-                ),
-                pystray.MenuItem("同步离线录音", self._sync_now),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
                     lambda _: "实时打字换位纠错：已开（点击关闭）"
@@ -776,37 +768,31 @@ class TrayPanel:
             self.cancel_dictation.set()
 
     def _toggle_source(self, icon=None, item=None):
-        order = ("local_mic", "system", "card")
-        nxt = order[(order.index(self.audio_source) + 1) % len(order)] if self.audio_source in order else "local_mic"
-        self.audio_source = nxt
-        if nxt == "local_mic":
-            self.mic_on.clear()
+        self.audio_source = "system" if self.audio_source == "local_mic" else "local_mic"
+        if self.audio_source == "local_mic":
             self.status("耳机麦克风待命 · 中键听写", "#166534")
             self.bar.show("🎧 已切到本机/耳机麦克风（中键 / Ctrl+Alt+Space 听写）", "#166534", 2000)
-        elif nxt == "system":
-            self.mic_on.clear()
+        else:
             self.status("音频源：电脑系统声音", "#4338CA")
             self.bar.show("🔊 已切到电脑系统声音（中键 / Ctrl+Alt+Space 开始转写）", "#4338CA", 2200)
-        else:
-            self.mic_on.set()
-            self.status("音频源：SoniNote 蓝牙录音卡", "#B45309")
-            self.bar.show("🎙 已切到 SoniNote 蓝牙录音卡，正在连接…", "#B45309", 2000)
 
     def _toggle_dictation(self, icon=None, item=None):
-        if (self.card and self.card.active) or self.sys_busy:
+        if self.sys_busy:
             self.stop_dictation_now.set()
-            return
-        if self.audio_source == "local_mic":
-            threading.Thread(target=self._capture_local_mic, args=(self.target(),), daemon=True).start()
             return
         if self.audio_source == "system":
             threading.Thread(target=self._capture_system_audio, args=(self.target(),), daemon=True).start()
             return
-        self._start()
+        threading.Thread(target=self._capture_local_mic, args=(self.target(),), daemon=True).start()
 
     @staticmethod
     def _pick_local_mic() -> tuple[int | None, str, int]:
-        """Pick Windows default physical mic (prefer WASAPI 48kHz, avoid virtual cables)."""
+        """Refresh PortAudio device list so hot-plugged headsets are detected immediately."""
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
         devices = sd.query_devices()
         apis = sd.query_hostapis()
         default_in = sd.default.device[0]
@@ -1144,15 +1130,10 @@ if __name__ == "__main__":
                 return
 
     threading.Thread(target=_watch_stop_event, daemon=True, name="stop-watcher").start()
-    worker_thread = threading.Thread(target=worker, args=(panel.stop, panel.status), daemon=True)
-    worker_thread.start()
-    bt_thread = threading.Thread(target=panel.bluetooth, daemon=True, name="bluetooth")
-    bt_thread.start()
     panel.run()
     panel.stop.set()
     panel.live_swap.stop()
     llm.stop()
-    bt_thread.join(timeout=6.0)
     if stop_event:
         kernel.CloseHandle(stop_event)
     kernel.CloseHandle(mutex)
