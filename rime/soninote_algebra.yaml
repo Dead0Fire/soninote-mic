@@ -1,0 +1,5 @@
+# 本机定制：个人高频换位规则（来自打字日志 card.log 统计）
+extra:
+  __append:
+    # bain→bian, limain→limian, youxain→youxian
+    - derive/([qtpdjlxbnm])ian$/$1ain/

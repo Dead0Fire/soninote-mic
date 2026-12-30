@@ -81,10 +81,30 @@ def clean(text):
     return " ".join(text.splitlines()).strip()
 
 
+def _hotword_context() -> str:
+    """Read user hotwords from CONFIG_DIR/phrases.txt (one per line, '#' comments)."""
+    path = CONFIG_DIR / "phrases.txt"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return ""
+    cached = getattr(_hotword_context, "_cache", None)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    words = []
+    for line in path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and line not in words:
+            words.append(line)
+    ctx = "，".join(words[:80])
+    _hotword_context._cache = (mtime, ctx)
+    return ctx
+
+
 def transcribe(audio, preview: bool = False):
     session, base = _cached_client()
     timeout = (1.5, 4.0) if preview else (1.5, 90.0)
-    data = {"language": "Chinese", "context": ""}
+    data = {"language": "Chinese", "context": _hotword_context()}
     if preview:
         data["preview"] = "1"
     result = session.post(

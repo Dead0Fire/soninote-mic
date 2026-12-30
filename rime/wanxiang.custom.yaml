@@ -1,0 +1,14 @@
+# 本机定制（soninote 生成）：纠错 + 语法模型上下文调频 + 个人换位规则
+patch:
+  speller/algebra:
+    __patch:
+      - wanxiang_algebra:/base/全拼
+      - wanxiang_algebra:/26jian
+      - soninote_algebra:/extra
+
+  # librime 内置：按 QWERTY 邻键自动纠错（按偏一个键也能出对的字）
+  translator/enable_correction: true
+  # 用 wanxiang-lts-zh-hans.gram 做上下文调频，长句更准
+  translator/contextual_suggestions: true
+
+  menu/page_size: 6

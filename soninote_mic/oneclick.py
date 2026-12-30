@@ -714,6 +714,8 @@ class TrayPanel:
         self.listener.start()
         self.bar = DictationBar()
         self.live_swap = LiveSwapCorrector(on_fix=None)
+        # Rime/万象拼音 now handles typo & transposition correction natively; keep live swap off by default
+        self.live_swap.enabled = False
         self.hotkeys = keyboard.GlobalHotKeys({
             "<ctrl>+<alt>+<space>": lambda: threading.Thread(target=self._toggle_dictation, daemon=True).start(),
             "<ctrl>+<alt>+s": lambda: threading.Thread(target=self._toggle_source, daemon=True).start(),
