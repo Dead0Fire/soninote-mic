@@ -14,6 +14,7 @@ import numpy as np
 import pyperclip
 import pystray
 import requests
+import sounddevice as sd
 from bleak import BleakClient
 from PIL import Image, ImageDraw
 from pynput import keyboard, mouse
@@ -689,7 +690,7 @@ class TrayPanel:
     def __init__(self):
         self.stop = threading.Event()
         self.mic_on = threading.Event()
-        self.mic_on.set()
+        # Default to wired/system headset mic: do not scan BLE or open VB-Cable unless switched to card mode
         self.sync_requested = threading.Event()
         since = INBOX.parent / "sync-since.txt"
         if not since.exists():
@@ -698,11 +699,11 @@ class TrayPanel:
         self.messages = queue.SimpleQueue()
         self.card = None
         self.previous = user.GetForegroundWindow()
-        self.status_text = "连接中"
-        self.status_color = "#52525B"
+        self.status_text = "耳机麦克风待命 · 中键听写"
+        self.status_color = "#166534"
         self.middle_down = False
         self.loop = None
-        self.audio_source = "mic"  # "mic" or "system" (WASAPI loopback)
+        self.audio_source = "local_mic"  # "local_mic" (wired/default mic), "system" (loopback), or "card" (BLE)
         self.sys_busy = False
         self.last_dictated_text = ""
         self.cancel_dictation = threading.Event()
@@ -721,19 +722,21 @@ class TrayPanel:
         self.hotkeys.start()
         self.icon = pystray.Icon(
             "soninote",
-            self._image(),
-            "SoniNote · 连接中",
+            self._image("#166534"),
+            "SoniNote · 耳机麦克风待命",
             menu=pystray.Menu(
                 pystray.MenuItem(lambda _: "状态：" + self.status_text, None, enabled=False),
                 pystray.MenuItem("开始/结束听写（中键 / Ctrl+Alt+Space）", self._toggle_dictation, default=True),
                 pystray.MenuItem(
-                    lambda _: "音频源：电脑系统声音（Ctrl+Alt+S 切回麦克风）"
-                    if self.audio_source == "system"
-                    else "音频源：录音卡麦克风（Ctrl+Alt+S 切系统声音）",
+                    lambda _: {
+                        "local_mic": "音频源：本机/耳机麦克风（Ctrl+Alt+S 切换）",
+                        "system": "音频源：电脑系统声音（Ctrl+Alt+S 切换）",
+                        "card": "音频源：SoniNote 蓝牙录音卡（Ctrl+Alt+S 切换）",
+                    }.get(self.audio_source, "音频源切换"),
                     self._toggle_source,
                 ),
                 pystray.MenuItem(
-                    lambda _: "暂停麦克风（Ctrl+Alt+M）" if self.mic_on.is_set() else "开启麦克风（Ctrl+Alt+M / 中键）",
+                    lambda _: "暂停蓝牙录音卡（Ctrl+Alt+M）" if self.mic_on.is_set() else "启用蓝牙录音卡（Ctrl+Alt+M）",
                     self._toggle_mic,
                 ),
                 pystray.MenuItem("同步离线录音", self._sync_now),
@@ -771,22 +774,112 @@ class TrayPanel:
             self.cancel_dictation.set()
 
     def _toggle_source(self, icon=None, item=None):
-        self.audio_source = "system" if self.audio_source == "mic" else "mic"
-        if self.audio_source == "system":
+        order = ("local_mic", "system", "card")
+        nxt = order[(order.index(self.audio_source) + 1) % len(order)] if self.audio_source in order else "local_mic"
+        self.audio_source = nxt
+        if nxt == "local_mic":
+            self.mic_on.clear()
+            self.status("耳机麦克风待命 · 中键听写", "#166534")
+            self.bar.show("🎧 已切到本机/耳机麦克风（中键 / Ctrl+Alt+Space 听写）", "#166534", 2000)
+        elif nxt == "system":
+            self.mic_on.clear()
             self.status("音频源：电脑系统声音", "#4338CA")
             self.bar.show("🔊 已切到电脑系统声音（中键 / Ctrl+Alt+Space 开始转写）", "#4338CA", 2200)
         else:
-            self.status("音频源：录音卡麦克风", "#166534")
-            self.bar.show("🎙 已切回录音卡麦克风", "#166534", 1800)
+            self.mic_on.set()
+            self.status("音频源：SoniNote 蓝牙录音卡", "#B45309")
+            self.bar.show("🎙 已切到 SoniNote 蓝牙录音卡，正在连接…", "#B45309", 2000)
 
     def _toggle_dictation(self, icon=None, item=None):
         if (self.card and self.card.active) or self.sys_busy:
             self.stop_dictation_now.set()
             return
+        if self.audio_source == "local_mic":
+            threading.Thread(target=self._capture_local_mic, args=(self.target(),), daemon=True).start()
+            return
         if self.audio_source == "system":
             threading.Thread(target=self._capture_system_audio, args=(self.target(),), daemon=True).start()
             return
         self._start()
+
+    @staticmethod
+    def _pick_local_mic() -> tuple[int | None, str, int]:
+        """Pick Windows default physical mic (prefer WASAPI 48kHz, avoid virtual cables)."""
+        devices = sd.query_devices()
+        apis = sd.query_hostapis()
+        default_in = sd.default.device[0]
+        def_name = devices[default_in]["name"] if (default_in is not None and default_in >= 0) else ""
+        # Prefer WASAPI matching the current Windows default mic name
+        if def_name and "cable" not in def_name.lower() and "todesk" not in def_name.lower():
+            for i, d in enumerate(devices):
+                if d["max_input_channels"] > 0 and d["name"] == def_name and "wasapi" in apis[d["hostapi"]]["name"].lower():
+                    return i, d["name"], int(d["default_samplerate"])
+            return default_in, def_name, int(devices[default_in]["default_samplerate"])
+        # Fallback: first real WASAPI microphone
+        for i, d in enumerate(devices):
+            low = d["name"].lower()
+            if d["max_input_channels"] > 0 and "wasapi" in apis[d["hostapi"]]["name"].lower():
+                if "cable" not in low and "todesk" not in low:
+                    return i, d["name"], int(d["default_samplerate"])
+        return None, def_name or "默认麦克风", 48000
+
+    def _capture_local_mic(self, target):
+        if self.sys_busy:
+            return
+        self.sys_busy = True
+        self.cancel_dictation.clear()
+        self.stop_dictation_now.clear()
+        dev_idx, dev_name, sr = self._pick_local_mic()
+        sr = sr if sr in (16000, 44100, 48000) else 48000
+        utt = Utterance(sr=sr, quiet_limit=0.90)
+        done = threading.Event()
+
+        def on_audio(indata, _frames, _time_info, _status):
+            mono = indata[:, 0].copy() if indata.ndim > 1 else indata.reshape(-1).copy()
+            if utt.push(mono):
+                done.set()
+
+        preview_stop = threading.Event()
+        stream = None
+        try:
+            blocksize = int(sr * 0.02)  # 20 ms frames matching VAD assumptions
+            stream = sd.InputStream(
+                device=dev_idx, samplerate=sr, channels=1, dtype="float32", blocksize=blocksize, callback=on_audio
+            )
+            stream.start()
+            log.info("local mic dictation started: %s (%d Hz)", dev_name, sr)
+            self.status(f"听写中 ({dev_name[:16]})", "#B45309")
+            self.bar.show("🎧 听写中… 停顿上屏 · 再按立刻结束 · Esc 取消", "#B45309")
+            threading.Thread(
+                target=run_live_preview, args=(utt, preview_stop, self.bar, False), daemon=True
+            ).start()
+            while not done.is_set() and not self.stop.is_set():
+                if self.cancel_dictation.is_set() or self.stop_dictation_now.is_set():
+                    break
+                time.sleep(0.04)
+        except Exception as exc:
+            log.exception("local mic capture failed")
+            self.bar.show(f"麦克风启动失败：{exc}", "#B91C1C", 2500)
+            self.status("耳机麦克风待命 · 中键听写", "#166534")
+            return
+        finally:
+            preview_stop.set()
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+            self.sys_busy = False
+
+        if self.stop.is_set():
+            return
+        if self.cancel_dictation.is_set():
+            self.status("耳机麦克风待命 · 中键听写", "#166534")
+            self.bar.show("已取消听写", "#52525B", 1000)
+            return
+        deliver(utt, target, self)
+        self.status("耳机麦克风待命 · 中键听写", "#166534")
 
     def _capture_system_audio(self, target):
         if self.sys_busy:
@@ -957,7 +1050,7 @@ class TrayPanel:
             return False
         if any(user.GetAsyncKeyState(key) & 0x8000 for key in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
             return False
-        if self.audio_source == "system":
+        if self.audio_source in ("local_mic", "system"):
             self.middle_down = True
             threading.Thread(target=self._toggle_dictation, daemon=True).start()
             self.listener.suppress_event()
@@ -988,6 +1081,9 @@ class TrayPanel:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         while not self.stop.is_set():
+            if not self.mic_on.is_set():
+                self.stop.wait(0.5)
+                continue
             output = None
             try:
                 device = find_virtual_cable_output()
