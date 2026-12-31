@@ -1,5 +1,51 @@
-# 本机定制：个人高频换位规则（来自打字日志 card.log 统计）
+# 本机定制：全拼高频错序/换位自动纠错规则（与全量汉语单音节零冲突）
+# 说明：万象上游 base/全拼 仅内置了部分 ang/eng/ing/ong/uang/un 换位，
+# 漏掉了 -uan (zhanu→zhuan)、-ian 全排列、-iang (-iagn/-anig)、-an/-en/-in 尾音换位、
+# zh/ch/sh 多字母韵母 h 后移、以及双字母音节逆序 (chuil→chuli, jiux→jixu, diyiey→diyiye)。
 extra:
   __append:
-    # bain→bian, limain→limian, youxain→youxian
-    - derive/([qtpdjlxbnm])ian$/$1ain/
+    # 1. -uan 全排列换位：zhanu / zhaun / zhuna / zhnau / zhnua → zhuan（含全声母）
+    - derive/^([dtnlgkhjqxrzcsy]|[zcs]h)uan$/$1aun/
+    - derive/^([dtnlgkhjqxrzcsy]|[zcs]h)uan$/$1una/
+    - derive/^([dtnlgkhjqxrzcsy]|[zcs]h)uan$/$1anu/
+    - derive/^([dtnlgkhjqxrzcsy]|[zcs]h)uan$/$1nau/
+    - derive/^([dtnlgkhjqxrzcsy]|[zcs]h)uan$/$1nua/
+
+    # 2. -ian 全排列换位：bain / bina / bnia / bnai → bian，limain → limian
+    - derive/^([bpmfdtnljqx])ian$/$1ain/
+    - derive/^([bpmfdtnljqx])ian$/$1ina/
+    - derive/^([bpmdtljqx])ian$/$1nia/
+    - derive/^([bpmdtljqx])ian$/$1nai/
+
+    # 3. -iang / -uang / -iong 补齐上游漏掉的换位：xiagn / xanig → xiang，zhanug → zhuang
+    - derive/^([qjlxn])iang$/$1iagn/
+    - derive/^([qjlxn])iang$/$1aign/
+    - derive/^([qjlxn])iang$/$1anig/
+    - derive/^(g|h|k|zh|ch|sh)uang$/$1anug/
+    - derive/^([jqx])iong$/$1onig/
+
+    # 4. -iao / -uai / -ua / -ai 补齐换位：xaio → xiao，zhiau → zhuai，xianzia → xianzai
+    - derive/^([bpmdtnljqx])iao$/$1aio/
+    - derive/^([bpmdtnljqx])iao$/$1aoi/
+    - derive/^(g|h|k|zh|ch|sh)uai$/$1iau/
+    - derive/^(ch|r)ua$/$1au/
+    - derive/^([bpmtnzcs]|[zcs]h)ai$/$1ia/
+
+    # 5. zh / ch / sh 声母 h 后移到首元音后：zuhan → zhuan，suho → shuo，zahng → zhang
+    - derive/^([zcs])h([aeiou])([a-z]+)$/$1$2h$3/
+
+    # 6. -en / -in / -an 鼻音尾换位：gne → gen，xni → xin，zhna → zhan
+    - derive/^([bpmfdtnlgkhwrzcs]|[zcs]h)en$/$1ne/
+    - derive/^([bpmdtnljqxy])in$/$1ni/
+    - derive/^([bpmfdtnlgkhwrzcsy]|[zcs]h)an$/$1na/
+
+    # 7. 单韵母/撮口呼换位：diyiey → diyiye，owmen → women，gaivl → gailv
+    - derive/^ye$/ey/
+    - derive/^wo$/ow/
+    - derive/^([nl])ve$/$1ev/
+    - derive/^([nl])v$/v$1/
+
+    # 8. 双字母 Ci/Cu 音节逆序（避开 in/it/id/is/up/us 常用英文短词）：
+    #    chuil → chuli（处理），jiux → jixu（继续），guanuy → guanyu（关于），keiy → keyi（可以）
+    - derive/^([bpmljqxyrzc])i$/i$1/
+    - derive/^([bmfdtlgkhjqxrzcyw])u$/u$1/
