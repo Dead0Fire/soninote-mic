@@ -1,0 +1,3 @@
+patch:
+  # 关闭右下角系统弹窗（「维护中」/ 状态切换通知），避免打字时弹卡片打扰
+  show_notifications: false
