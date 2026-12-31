@@ -49,3 +49,8 @@ extra:
     #    chuil → chuli（处理），jiux → jixu（继续），guanuy → guanyu（关于），keiy → keyi（可以）
     - derive/^([bpmljqxyrzc])i$/i$1/
     - derive/^([bmfdtlgkhjqxrzcyw])u$/u$1/
+
+    # 9. 补齐上游漏掉的无前鼻音音节漏 g 容错（tin→ting 听力，din→ding 定位，den→deng）
+    - derive/^([dt])ing$/$1in/
+    - derive/^deng$/den/
+

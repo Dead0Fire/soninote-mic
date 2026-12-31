@@ -1,12 +1,14 @@
-# 本机定制（soninote 生成）：纠错 + 语法模型上下文调频 + 个人换位规则
+# 本机定制（soninote 生成）：纠错 + 前后鼻音模糊 + 语法模型上下文调频 + 个人换位规则
 patch:
   speller/algebra:
     __patch:
+      - wanxiang_algebra:/模糊音_in_ing
+      - wanxiang_algebra:/模糊音_en_eng
       - wanxiang_algebra:/base/全拼
       - wanxiang_algebra:/26jian
       - soninote_algebra:/extra
 
-  # 输入框编码自动回显为纠错后的标准无调拼音（如打 zhanu 实时显示 zhuan，打 chuil 实时显示 chu li；按回车仍上屏原始英文）
+  # 输入框编码自动回显为纠错后的标准无调拼音（如打 tinli 实时显示 ting li，打 zhanu 实时显示 zhuan；按回车仍上屏原始英文）
   switches/@6/reset: 2
 
   # librime 内置：按 QWERTY 邻键自动纠错（按偏一个键也能出对的字）
